@@ -1,159 +1,207 @@
 import express from "express";
-import dotenv from "dotenv";
+import bodyParser from "body-parser";
 import { google } from "googleapis";
-import fetch from "node-fetch";
+import duckdb from "duckdb";
+import dotenv from "dotenv";
 
 dotenv.config();
 
 const app = express();
+app.use(bodyParser.urlencoded({ extended: true }));
+app.use(bodyParser.json());
+
 const PORT = process.env.PORT || 3000;
+const BASE_URL = process.env.BASE_URL; // e.g., ngrok URL
+const SHARED_FOLDER_ID = process.env.GOOGLE_FOLDER_ID;
 
-// Slack sends x-www-form-urlencoded
-app.use(express.urlencoded({ extended: false }));
-app.use(express.json());
+// Initialize DuckDB
+const db = new duckdb.Database("./tokens.duckdb");
+db.run(`
+  CREATE TABLE IF NOT EXISTS user_tokens (
+    slack_user_id TEXT PRIMARY KEY,
+    access_token TEXT,
+    refresh_token TEXT,
+    expiry_date BIGINT
+  )
+`);
 
-// In-memory token store (keyed by Slack user_id)
-const userTokens = {};
-
-// Google OAuth2 client settings
-const SCOPES = [
-    "https://www.googleapis.com/auth/drive.file",
-
-];
-
-function createOAuth2Client() {
-    return new google.auth.OAuth2(
-        process.env.GOOGLE_CLIENT_ID,
-        process.env.GOOGLE_CLIENT_SECRET,
-        `${process.env.BASE_URL}/oauth2callback`
+// Save tokens
+async function saveTokens(slackUserId, tokens) {
+    const stmt = db.prepare(`
+    INSERT INTO user_tokens (slack_user_id, access_token, refresh_token, expiry_date)
+    VALUES (?, ?, ?, ?)
+    ON CONFLICT(slack_user_id) DO UPDATE SET
+      access_token=excluded.access_token,
+      refresh_token=excluded.refresh_token,
+      expiry_date=excluded.expiry_date
+  `);
+    stmt.run(
+        slackUserId,
+        tokens.access_token,
+        tokens.refresh_token,
+        tokens.expiry_date
     );
 }
 
-// Generate OAuth URL for a Slack user
-function getAuthUrl(slackUserId) {
-    const oauth2Client = createOAuth2Client();
-    return oauth2Client.generateAuthUrl({
-        access_type: "offline",
-        prompt: "consent",
-        scope: SCOPES,
-        state: slackUserId, // pass slack user_id through state
+// Get tokens
+async function getTokens(slackUserId) {
+    return new Promise((resolve, reject) => {
+        db.all(
+            `SELECT * FROM user_tokens WHERE slack_user_id = ?`,
+            [slackUserId],
+            (err, rows) => {
+                if (err) return reject(err);
+                if (!rows || rows.length === 0) return resolve(null);
+                const row = rows[0];
+                resolve({
+                    access_token: row.access_token,
+                    refresh_token: row.refresh_token,
+                    expiry_date: row.expiry_date,
+                });
+            }
+        );
     });
 }
 
-// Helper to respond asynchronously to Slack
-async function respondToSlack(responseUrl, message) {
-    await fetch(responseUrl, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(message),
-    });
+// OAuth2 client setup
+function getOAuthClient() {
+    return new google.auth.OAuth2(
+        process.env.GOOGLE_CLIENT_ID,
+        process.env.GOOGLE_CLIENT_SECRET,
+        `${BASE_URL}/oauth2callback`
+    );
 }
 
-/**
- * Slash command endpoint
- */
-app.post("/slack/new-sheet", async (req, res) => {
-    const { user_id, user_name, text, response_url } = req.body;
+const SCOPES = ["https://www.googleapis.com/auth/drive.file"];
 
-    // Immediate Slack response to avoid timeout
-    res.status(200).send("🧾 Working on your sheet…");
+// Slash command handler
+app.post("/new-sheet", async (req, res) => {
+    const { user_id, text, response_url } = req.body;
 
-    // Check if user has tokens
-    if (!userTokens[user_id]) {
-        const authUrl = getAuthUrl(user_id);
-        await respondToSlack(response_url, {
-            text: `⚠️ @${user_name}, please authorize the app to create sheets: ${authUrl}`,
-        });
+    // Immediate response to avoid dispatch_failed
+    res.status(200).send();
+
+    if (!user_id || !response_url) {
+        console.error("Missing user_id or response_url in payload:", req.body);
         return;
     }
 
-    const oauth2Client = createOAuth2Client();
-    oauth2Client.setCredentials(userTokens[user_id]);
-
-    const drive = google.drive({ version: "v3", auth: oauth2Client });
-    const sheets = google.sheets({ version: "v4", auth: oauth2Client });
+    // Send a message in the channel that the request is being processed
+    const startMsg = {
+        response_type: "in_channel",
+        text: `<@${user_id}> requested a new sheet. Processing...`,
+    };
+    fetch(response_url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(startMsg),
+    }).catch(console.error);
 
     try {
-        const sheetName = text?.trim();
-        if (!sheetName) {
-            await respondToSlack(response_url, {
-                text: "❌ You must provide a sheet name, e.g., `/new-sheet My Sheet`",
+        let tokens = await getTokens(user_id);
+
+        // If user hasn't authorized, send OAuth link
+        if (!tokens) {
+            const oauth2Client = getOAuthClient();
+            const authUrl = oauth2Client.generateAuthUrl({
+                access_type: "offline",
+                scope: SCOPES,
+                state: user_id, // pass Slack user_id
+            });
+
+            const authMsg = {
+                response_type: "ephemeral", // only visible to user
+                text: `Please authorize access to your Google Drive: ${authUrl}`,
+            };
+            await fetch(response_url, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(authMsg),
             });
             return;
         }
 
-        const folderId = process.env.GOOGLE_FOLDER_ID;
+        // Set up OAuth2 client with stored tokens
+        const oauth2Client = getOAuthClient();
+        oauth2Client.setCredentials(tokens);
+
+        // Refresh access token if needed
+        const accessToken = await oauth2Client.getAccessToken();
+        oauth2Client.setCredentials({ access_token: accessToken.token });
+
+        const drive = google.drive({ version: "v3", auth: oauth2Client });
+        const sheetName = text?.trim() || `Sheet from Slack ${user_id}`;
 
         // Check for existing sheet
-        const existing = await drive.files.list({
-            q: `
-        mimeType='application/vnd.google-apps.spreadsheet'
-        and name='${sheetName.replace(/'/g, "\\'")}'
-        and '${folderId}' in parents
-        and trashed=false
-      `,
+        const existingFiles = await drive.files.list({
+            q: `'${SHARED_FOLDER_ID}' in parents and name='${sheetName}' and mimeType='application/vnd.google-apps.spreadsheet'`,
             fields: "files(id, name)",
         });
 
-        if (existing.data.files.length > 0) {
-            await respondToSlack(response_url, {
-                text: `⚠️ A sheet named *${sheetName}* already exists.`,
+        if (existingFiles.data.files.length > 0) {
+            const msg = {
+                response_type: "in_channel",
+                text: `<@${user_id}>, a sheet named "${sheetName}" already exists.`,
+            };
+            await fetch(response_url, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(msg),
             });
             return;
         }
 
-        // Create new sheet
-        const spreadsheet = await sheets.spreadsheets.create({
-            requestBody: { properties: { title: sheetName } },
+        // Create new sheet in shared folder
+        const file = await drive.files.create({
+            resource: {
+                name: sheetName,
+                mimeType: "application/vnd.google-apps.spreadsheet",
+                parents: [SHARED_FOLDER_ID],
+            },
+            fields: "id, name, webViewLink",
         });
 
-        const fileId = spreadsheet.data.spreadsheetId;
-
-        // Move to shared folder
-        await drive.files.update({
-            fileId,
-            addParents: folderId,
-            removeParents: "root",
-            fields: "id, parents",
-        });
-
-        const sheetUrl = `https://docs.google.com/spreadsheets/d/${fileId}`;
-        await respondToSlack(response_url, {
-            text: `✅ *${sheetName}* created by @${user_name}\n${sheetUrl}`,
+        const msg = {
+            response_type: "in_channel",
+            text: `<@${user_id}> created a new sheet: <${file.data.webViewLink}|${file.data.name}>`,
+        };
+        await fetch(response_url, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(msg),
         });
     } catch (err) {
         console.error("Error creating sheet:", err);
-        await respondToSlack(response_url, {
-            text: "❌ Something went wrong creating the sheet.",
+        const errMsg = {
+            response_type: "ephemeral",
+            text: `Error creating sheet: ${err.message}`,
+        };
+        await fetch(response_url, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(errMsg),
         });
     }
 });
 
-/**
- * OAuth2 callback endpoint
- */
+// OAuth2 callback
 app.get("/oauth2callback", async (req, res) => {
-    const { code, state: slackUserId } = req.query;
+    const code = req.query.code;
+    const slackUserId = req.query.state;
 
-    if (!code || !slackUserId) {
-        return res.status(400).send("Missing code or state");
-    }
+    if (!code || !slackUserId) return res.status(400).send("Missing code or state");
 
-    const oauth2Client = createOAuth2Client();
-
+    const oauth2Client = getOAuthClient();
     try {
         const { tokens } = await oauth2Client.getToken(code);
-        userTokens[slackUserId] = tokens; // store tokens for this Slack user
-
-        res.send(
-            "✅ Authorization successful! You can now go back to Slack and use /new-sheet."
-        );
+        await saveTokens(slackUserId, tokens);
+        res.send("✅ Authorization successful! You can now use /new-sheet in Slack.");
     } catch (err) {
-        console.error("OAuth2 callback error:", err);
-        res.status(500).send("❌ Authorization failed");
+        console.error(err);
+        res.status(500).send("Failed to get tokens");
     }
 });
 
 app.listen(PORT, () => {
-    console.log(`🚀 Server running on ${process.env.BASE_URL}`);
+    console.log(`Server running on ${BASE_URL}`);
 });
