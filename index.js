@@ -86,10 +86,25 @@ app.post("/new-sheet", async (req, res) => {
         return;
     }
 
+    // Require a sheet name
+    const sheetName = text?.trim();
+    if (!sheetName) {
+        const msg = {
+            response_type: "ephemeral",
+            text: ":warning: You must provide a sheet name. Usage: `/new-sheet Sheet Name`",
+        };
+        await fetch(response_url, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(msg),
+        });
+        return;
+    }
+
     // Send a message in the channel that the request is being processed
     const startMsg = {
-        response_type: "in_channel",
-        text: `<@${user_id}> requested a new sheet. Processing...`,
+        response_type: "ephemeral",
+        text: `🕒 Creating your sheet *${sheetName}*...`,
     };
     fetch(response_url, {
         method: "POST",
@@ -130,7 +145,7 @@ app.post("/new-sheet", async (req, res) => {
         oauth2Client.setCredentials({ access_token: accessToken.token });
 
         const drive = google.drive({ version: "v3", auth: oauth2Client });
-        const sheetName = text?.trim() || `Sheet from Slack ${user_id}`;
+
 
         // Check for existing sheet
         const existingFiles = await drive.files.list({
@@ -140,8 +155,8 @@ app.post("/new-sheet", async (req, res) => {
 
         if (existingFiles.data.files.length > 0) {
             const msg = {
-                response_type: "in_channel",
-                text: `<@${user_id}>, a sheet named "${sheetName}" already exists.`,
+                response_type: "ephemeral",
+                text: `⚠️ A sheet named *${sheetName}* already exists.`,
             };
             await fetch(response_url, {
                 method: "POST",
@@ -163,7 +178,7 @@ app.post("/new-sheet", async (req, res) => {
 
         const msg = {
             response_type: "in_channel",
-            text: `<@${user_id}> created a new sheet: <${file.data.webViewLink}|${file.data.name}>`,
+            text: `:page_facing_up: New sheet created *${sheetName}*: ${file.data.webViewLink}`,
         };
         await fetch(response_url, {
             method: "POST",
