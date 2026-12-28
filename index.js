@@ -1,5 +1,6 @@
+import crypto from "crypto";
 import express from "express";
-import bodyParser from "body-parser";
+import { forward } from "@ngrok/express";
 import { google } from "googleapis";
 import duckdb from "duckdb";
 import dotenv from "dotenv";
@@ -7,12 +8,16 @@ import dotenv from "dotenv";
 dotenv.config();
 
 const app = express();
-app.use(bodyParser.urlencoded({ extended: true }));
-app.use(bodyParser.json());
+app.use(express.urlencoded({ extended: false, verify: (request, _response, buffer) => { request.rawBody = buffer.toString("utf8"); } }));
+app.use(express.json());
 
 const PORT = process.env.PORT || 3000;
-const BASE_URL = process.env.BASE_URL; // e.g., ngrok URL
+let baseUrl;
 const SHARED_FOLDER_ID = process.env.GOOGLE_FOLDER_ID;
+const TRACKING_SPREADSHEET_ID = process.env.TRACKING_SPREADSHEET_ID;
+const TRACKING_SHEET_TAB = process.env.TRACKING_SHEET_TAB || "Sheet1";
+const SLACK_BOT_TOKEN = process.env.SLACK_BOT_TOKEN;
+const SLACK_SIGNING_SECRET = process.env.SLACK_SIGNING_SECRET;
 
 // Initialize DuckDB
 const db = new duckdb.Database("./tokens.duckdb");
@@ -27,20 +32,34 @@ db.run(`
 
 // Save tokens
 async function saveTokens(slackUserId, tokens) {
-    const stmt = db.prepare(`
+    return new Promise((resolve, reject) => {
+        db.run(`
     INSERT INTO user_tokens (slack_user_id, access_token, refresh_token, expiry_date)
     VALUES (?, ?, ?, ?)
     ON CONFLICT(slack_user_id) DO UPDATE SET
       access_token=excluded.access_token,
       refresh_token=excluded.refresh_token,
       expiry_date=excluded.expiry_date
-  `);
-    stmt.run(
-        slackUserId,
-        tokens.access_token,
-        tokens.refresh_token,
-        tokens.expiry_date
-    );
+  `,
+            slackUserId,
+            tokens.access_token,
+            tokens.refresh_token,
+            tokens.expiry_date,
+            (err) => {
+                if (err) return reject(err);
+                resolve();
+            }
+        );
+    });
+}
+
+async function deleteTokens(slackUserId) {
+    return new Promise((resolve, reject) => {
+        db.run("DELETE FROM user_tokens WHERE slack_user_id = ?", slackUserId, (err) => {
+            if (err) return reject(err);
+            resolve();
+        });
+    });
 }
 
 // Get tokens
@@ -68,11 +87,31 @@ function getOAuthClient() {
     return new google.auth.OAuth2(
         process.env.GOOGLE_CLIENT_ID,
         process.env.GOOGLE_CLIENT_SECRET,
-        `${BASE_URL}/oauth2callback`
+        `${baseUrl}/oauth2callback`
     );
 }
 
 const SCOPES = ["https://www.googleapis.com/auth/drive.file"];
+
+async function requestAuthorization(slackUserId, responseUrl, message) {
+    const authUrl = getOAuthClient().generateAuthUrl({
+        access_type: "offline",
+        prompt: "consent",
+        scope: SCOPES,
+        state: slackUserId,
+    });
+    const response = await fetch(responseUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+            response_type: "ephemeral",
+            text: `${message} ${authUrl}`,
+        }),
+    });
+    if (!response.ok) {
+        throw new Error(`Failed to send Google authorization link to Slack (${response.status})`);
+    }
+}
 
 // Slash command handler
 app.post("/new-sheet", async (req, res) => {
@@ -117,22 +156,7 @@ app.post("/new-sheet", async (req, res) => {
 
         // If user hasn't authorized, send OAuth link
         if (!tokens) {
-            const oauth2Client = getOAuthClient();
-            const authUrl = oauth2Client.generateAuthUrl({
-                access_type: "offline",
-                scope: SCOPES,
-                state: user_id, // pass Slack user_id
-            });
-
-            const authMsg = {
-                response_type: "ephemeral", // only visible to user
-                text: `Please authorize access to your Google Drive: ${authUrl}`,
-            };
-            await fetch(response_url, {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify(authMsg),
-            });
+            await requestAuthorization(user_id, response_url, "Please authorize access to your Google Drive:");
             return;
         }
 
@@ -141,8 +165,16 @@ app.post("/new-sheet", async (req, res) => {
         oauth2Client.setCredentials(tokens);
 
         // Refresh access token if needed
-        const accessToken = await oauth2Client.getAccessToken();
-        oauth2Client.setCredentials({ access_token: accessToken.token });
+        try {
+            await oauth2Client.getAccessToken();
+        } catch (err) {
+            if (err.response?.data?.error !== "invalid_grant") throw err;
+            console.warn("Google authorization is no longer valid; requesting authorization again.");
+            await deleteTokens(user_id);
+            await requestAuthorization(user_id, response_url,
+                "Your Google authorization expired or was revoked. Please authorize again, then rerun /new-sheet:");
+            return;
+        }
 
         const drive = google.drive({ version: "v3", auth: oauth2Client });
 
@@ -186,7 +218,7 @@ app.post("/new-sheet", async (req, res) => {
             body: JSON.stringify(msg),
         });
     } catch (err) {
-        console.error("Error creating sheet:", err);
+        console.error("Error creating sheet:", err.message);
         const errMsg = {
             response_type: "ephemeral",
             text: `Error creating sheet: ${err.message}`,
@@ -212,11 +244,21 @@ app.get("/oauth2callback", async (req, res) => {
         await saveTokens(slackUserId, tokens);
         res.send("✅ Authorization successful! You can now use /new-sheet in Slack.");
     } catch (err) {
-        console.error(err);
+        console.error("Failed to get Google tokens:", err.message);
         res.status(500).send("Failed to get tokens");
     }
 });
 
-app.listen(PORT, () => {
-    console.log(`Server running on ${BASE_URL}`);
+
+// Your app and routes stay as they are. Start forwarding once it's listening:
+app.listen(8085, async () => {
+  try {
+    const tunnel = await forward(8085);
+    baseUrl = tunnel.url;
+    console.log(`Available at: ${baseUrl}`);
+    console.log(`Slack Request URL: ${baseUrl}/new-sheet`);
+    console.log(`Google OAuth redirect URI: ${baseUrl}/oauth2callback`);
+  } catch (err) {
+    console.error("Failed to start ngrok tunnel:", err.message);
+  }
 });
