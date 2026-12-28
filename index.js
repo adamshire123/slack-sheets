@@ -9,7 +9,23 @@ dotenv.config();
 
 const app = express();
 app.use(express.urlencoded({ extended: false, verify: (request, _response, buffer) => { request.rawBody = buffer.toString("utf8"); } }));
-app.use(express.json());
+app.use(express.json({ verify: (request, _response, buffer) => { request.rawBody = buffer.toString("utf8"); } }));
+app.use("/new-sheet", (req, res, next) => {
+    if (req.method !== "POST") return next();
+    const timestamp = req.get("x-slack-request-timestamp");
+    const signature = req.get("x-slack-signature");
+    if (!SLACK_SIGNING_SECRET || !/^\d+$/.test(timestamp || "") ||
+        Math.abs(Date.now() / 1000 - Number(timestamp)) > 300 ||
+        !/^v0=[a-f0-9]{64}$/.test(signature || "") || typeof req.rawBody !== "string") {
+        return res.sendStatus(401);
+    }
+    const expected = "v0=" + crypto.createHmac("sha256", SLACK_SIGNING_SECRET)
+        .update(`v0:${timestamp}:${req.rawBody}`).digest("hex");
+    if (!crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expected))) {
+        return res.sendStatus(401);
+    }
+    next();
+});
 
 const PORT = process.env.PORT || 3000;
 let baseUrl;
@@ -251,9 +267,9 @@ app.get("/oauth2callback", async (req, res) => {
 
 
 // Your app and routes stay as they are. Start forwarding once it's listening:
-app.listen(8085, async () => {
+app.listen(Number(PORT), async () => {
   try {
-    const tunnel = await forward(8085);
+    const tunnel = await forward(Number(PORT));
     baseUrl = tunnel.url;
     console.log(`Available at: ${baseUrl}`);
     console.log(`Slack Request URL: ${baseUrl}/new-sheet`);
