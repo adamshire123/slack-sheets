@@ -1,31 +1,10 @@
-import crypto from "crypto";
-import express from "express";
+import { App, ExpressReceiver } from "@slack/bolt";
+import { DuckDBInstance } from "@duckdb/node-api";
 import { forward } from "@ngrok/express";
 import { google } from "googleapis";
-import duckdb from "duckdb";
 import dotenv from "dotenv";
 
 dotenv.config();
-
-const app = express();
-app.use(express.urlencoded({ extended: false, verify: (request, _response, buffer) => { request.rawBody = buffer.toString("utf8"); } }));
-app.use(express.json({ verify: (request, _response, buffer) => { request.rawBody = buffer.toString("utf8"); } }));
-app.use("/new-sheet", (req, res, next) => {
-    if (req.method !== "POST") return next();
-    const timestamp = req.get("x-slack-request-timestamp");
-    const signature = req.get("x-slack-signature");
-    if (!SLACK_SIGNING_SECRET || !/^\d+$/.test(timestamp || "") ||
-        Math.abs(Date.now() / 1000 - Number(timestamp)) > 300 ||
-        !/^v0=[a-f0-9]{64}$/.test(signature || "") || typeof req.rawBody !== "string") {
-        return res.sendStatus(401);
-    }
-    const expected = "v0=" + crypto.createHmac("sha256", SLACK_SIGNING_SECRET)
-        .update(`v0:${timestamp}:${req.rawBody}`).digest("hex");
-    if (!crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expected))) {
-        return res.sendStatus(401);
-    }
-    next();
-});
 
 const PORT = process.env.PORT || 3000;
 let baseUrl;
@@ -35,9 +14,29 @@ const TRACKING_SHEET_TAB = process.env.TRACKING_SHEET_TAB || "Sheet1";
 const SLACK_BOT_TOKEN = process.env.SLACK_BOT_TOKEN;
 const SLACK_SIGNING_SECRET = process.env.SLACK_SIGNING_SECRET;
 
+if (!SLACK_BOT_TOKEN || !SLACK_SIGNING_SECRET) {
+    throw new Error("SLACK_BOT_TOKEN and SLACK_SIGNING_SECRET must be configured");
+}
+
+const receiver = new ExpressReceiver({
+    signingSecret: SLACK_SIGNING_SECRET,
+    endpoints: "/new-sheet",
+});
+const app = new App({
+    token: SLACK_BOT_TOKEN,
+    receiver,
+    deferInitialization: true,
+});
+
+app.error(async (error) => {
+    console.error("Slack command failed:", error.message);
+});
+
 // Initialize DuckDB
-const db = new duckdb.Database("./tokens.duckdb");
-db.run(`
+const db = await DuckDBInstance.create("./tokens.duckdb");
+const setupConnection = await db.connect();
+try {
+    await setupConnection.run(`
   CREATE TABLE IF NOT EXISTS user_tokens (
     slack_user_id TEXT PRIMARY KEY,
     access_token TEXT,
@@ -45,99 +44,94 @@ db.run(`
     expiry_date BIGINT
   )
 `);
+} finally {
+    setupConnection.closeSync();
+}
 
-// Save tokens
+async function withConnection(operation) {
+    const connection = await db.connect();
+    try {
+        return await operation(connection);
+    } finally {
+        connection.closeSync();
+    }
+}
+
 async function saveTokens(slackUserId, tokens) {
-    return new Promise((resolve, reject) => {
-        db.run(`
+    await withConnection((connection) => connection.run(`
     INSERT INTO user_tokens (slack_user_id, access_token, refresh_token, expiry_date)
     VALUES (?, ?, ?, ?)
     ON CONFLICT(slack_user_id) DO UPDATE SET
       access_token=excluded.access_token,
       refresh_token=excluded.refresh_token,
       expiry_date=excluded.expiry_date
-  `,
-            slackUserId,
-            tokens.access_token,
-            tokens.refresh_token,
-            tokens.expiry_date,
-            (err) => {
-                if (err) return reject(err);
-                resolve();
-            }
-        );
-    });
+  `, [
+        slackUserId,
+        tokens.access_token ?? null,
+        tokens.refresh_token ?? null,
+        tokens.expiry_date ?? null,
+    ]));
 }
 
 async function deleteTokens(slackUserId) {
-    return new Promise((resolve, reject) => {
-        db.run("DELETE FROM user_tokens WHERE slack_user_id = ?", slackUserId, (err) => {
-            if (err) return reject(err);
-            resolve();
-        });
-    });
+    await withConnection((connection) =>
+        connection.run("DELETE FROM user_tokens WHERE slack_user_id = ?", [slackUserId]));
 }
 
 // Get tokens
 async function getTokens(slackUserId) {
-    return new Promise((resolve, reject) => {
-        db.all(
+    return withConnection(async (connection) => {
+        const reader = await connection.runAndReadAll(
             `SELECT * FROM user_tokens WHERE slack_user_id = ?`,
-            [slackUserId],
-            (err, rows) => {
-                if (err) return reject(err);
-                if (!rows || rows.length === 0) return resolve(null);
-                const row = rows[0];
-                resolve({
-                    access_token: row.access_token,
-                    refresh_token: row.refresh_token,
-                    expiry_date: row.expiry_date,
-                });
-            }
+            [slackUserId]
         );
+        const row = reader.getRowObjects()[0];
+        if (!row) return null;
+        const expiryDate = row.expiry_date === null ? null : Number(row.expiry_date);
+        if (expiryDate !== null && !Number.isSafeInteger(expiryDate)) {
+            throw new Error("Stored token expiry date is invalid");
+        }
+        return {
+            access_token: row.access_token,
+            refresh_token: row.refresh_token,
+            expiry_date: expiryDate,
+        };
     });
 }
 
 // OAuth2 client setup
 function getOAuthClient() {
-    return new google.auth.OAuth2(
-        process.env.GOOGLE_CLIENT_ID,
-        process.env.GOOGLE_CLIENT_SECRET,
-        `${baseUrl}/oauth2callback`
-    );
+    return new google.auth.OAuth2({
+        clientId: process.env.GOOGLE_CLIENT_ID,
+        clientSecret: process.env.GOOGLE_CLIENT_SECRET,
+        redirectUri: `${baseUrl}/oauth2callback`,
+    });
 }
 
 const SCOPES = ["https://www.googleapis.com/auth/drive.file"];
 
-async function requestAuthorization(slackUserId, responseUrl, message) {
+async function requestAuthorization(slackUserId, respond, message) {
     const authUrl = getOAuthClient().generateAuthUrl({
         access_type: "offline",
         prompt: "consent",
         scope: SCOPES,
         state: slackUserId,
     });
-    const response = await fetch(responseUrl, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-            response_type: "ephemeral",
-            text: `${message} ${authUrl}`,
-        }),
+    await respond({
+        response_type: "ephemeral",
+        text: `${message} ${authUrl}`,
     });
-    if (!response.ok) {
-        throw new Error(`Failed to send Google authorization link to Slack (${response.status})`);
-    }
 }
 
 // Slash command handler
-app.post("/new-sheet", async (req, res) => {
-    const { user_id, text, response_url } = req.body;
+app.command("/new-sheet", async ({ command, ack, respond }) => {
+    const { user_id, text, response_url } = command;
 
     // Immediate response to avoid dispatch_failed
-    res.status(200).send();
+    await ack();
 
     if (!user_id || !response_url) {
-        console.error("Missing user_id or response_url in payload:", req.body);
+        console.error("Missing user_id or response_url in Slack command");
         return;
     }
 
@@ -148,11 +142,7 @@ app.post("/new-sheet", async (req, res) => {
             response_type: "ephemeral",
             text: ":warning: You must provide a sheet name. Usage: `/new-sheet Sheet Name`",
         };
-        await fetch(response_url, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(msg),
-        });
+        await respond(msg);
         return;
     }
 
@@ -161,18 +151,13 @@ app.post("/new-sheet", async (req, res) => {
         response_type: "ephemeral",
         text: `🕒 Creating your sheet *${sheetName}*...`,
     };
-    fetch(response_url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(startMsg),
-    }).catch(console.error);
-
     try {
+        await respond(startMsg);
         let tokens = await getTokens(user_id);
 
         // If user hasn't authorized, send OAuth link
         if (!tokens) {
-            await requestAuthorization(user_id, response_url, "Please authorize access to your Google Drive:");
+            await requestAuthorization(user_id, respond, "Please authorize access to your Google Drive:");
             return;
         }
 
@@ -187,7 +172,7 @@ app.post("/new-sheet", async (req, res) => {
             if (err.response?.data?.error !== "invalid_grant") throw err;
             console.warn("Google authorization is no longer valid; requesting authorization again.");
             await deleteTokens(user_id);
-            await requestAuthorization(user_id, response_url,
+            await requestAuthorization(user_id, respond,
                 "Your Google authorization expired or was revoked. Please authorize again, then rerun /new-sheet:");
             return;
         }
@@ -206,11 +191,7 @@ app.post("/new-sheet", async (req, res) => {
                 response_type: "ephemeral",
                 text: `⚠️ A sheet named *${sheetName}* already exists.`,
             };
-            await fetch(response_url, {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify(msg),
-            });
+            await respond(msg);
             return;
         }
 
@@ -228,27 +209,19 @@ app.post("/new-sheet", async (req, res) => {
             response_type: "in_channel",
             text: `:page_facing_up: New sheet created *${sheetName}*: ${file.data.webViewLink}`,
         };
-        await fetch(response_url, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(msg),
-        });
+        await respond(msg);
     } catch (err) {
         console.error("Error creating sheet:", err.message);
         const errMsg = {
             response_type: "ephemeral",
             text: `Error creating sheet: ${err.message}`,
         };
-        await fetch(response_url, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(errMsg),
-        });
+        await respond(errMsg);
     }
 });
 
 // OAuth2 callback
-app.get("/oauth2callback", async (req, res) => {
+receiver.router.get("/oauth2callback", async (req, res) => {
     const code = req.query.code;
     const slackUserId = req.query.state;
 
@@ -266,15 +239,24 @@ app.get("/oauth2callback", async (req, res) => {
 });
 
 
-// Your app and routes stay as they are. Start forwarding once it's listening:
-app.listen(Number(PORT), async () => {
-  try {
-    const tunnel = await forward(Number(PORT));
-    baseUrl = tunnel.url;
-    console.log(`Available at: ${baseUrl}`);
-    console.log(`Slack Request URL: ${baseUrl}/new-sheet`);
-    console.log(`Google OAuth redirect URI: ${baseUrl}/oauth2callback`);
-  } catch (err) {
-    console.error("Failed to start ngrok tunnel:", err.message);
-  }
-});
+async function start() {
+    try {
+        await app.init();
+        await app.start(Number(PORT));
+    } catch (err) {
+        console.error("Failed to start Slack app:", err.message);
+        process.exitCode = 1;
+        return;
+    }
+    try {
+        const tunnel = await forward(Number(PORT));
+        baseUrl = tunnel.url;
+        console.log(`Available at: ${baseUrl}`);
+        console.log(`Slack Request URL: ${baseUrl}/new-sheet`);
+        console.log(`Google OAuth redirect URI: ${baseUrl}/oauth2callback`);
+    } catch (err) {
+        console.error("Failed to start ngrok tunnel:", err.message);
+    }
+}
+
+await start();
