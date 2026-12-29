@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="Privacy Policy for Slack Sheets: what Google and Slack information the app handles, how it is used, stored, shared, and deleted.">
+<title>Privacy Policy - Slack Sheets</title>
+<style>
+body { font: 16px/1.6 system-ui, -apple-system, "Segoe UI", sans-serif; max-width: 46rem; margin: 2rem auto; padding: 0 1rem; color: #1f2328; background: #fff; }
+h1, h2, h3 { line-height: 1.25; }
+h2 { margin-top: 2rem; }
+nav { margin-bottom: 1.5rem; }
+nav a { margin-right: 1rem; }
+code { background: #f0f2f5; padding: 0.1em 0.3em; border-radius: 3px; overflow-wrap: anywhere; }
+a { color: #0b57d0; }
+footer { margin-top: 3rem; padding-top: 1rem; border-top: 1px solid #d0d7de; font-size: 0.95rem; }
+</style>
+</head>
+<body>
+<nav aria-label="Site">
+<a href="index.html">Home</a>
+<a href="privacy.html">Privacy Policy</a>
+<a href="terms.html">Terms of Service</a>
+</nav>
+
+<main>
+<h1>Privacy Policy</h1>
+<p><strong>Effective date:</strong> December 29, 2026</p>
+
+<p>Slack Sheets (the "app") lets people in a Slack workspace create Google Sheets by typing
+<code>/new-sheet Sheet Name</code>. This policy explains what information the app handles, why, how it is used,
+stored, and shared, and how you can control it. The app is run by an individual (the "operator"), the GitHub
+user <a href="https://github.com/adamshire123">adamshire123</a>, as a small project. To reach the operator, see
+<a href="#contact">Contact</a>.</p>
+
+<h2 id="summary">Summary</h2>
+<ul>
+<li>The app creates spreadsheets in your Google Drive when you ask it to, and does nothing else with your Drive.</li>
+<li>It cannot open your other files and does not read the contents of your spreadsheets.</li>
+<li>It stores one encrypted Google credential per user so you do not have to sign in every time.</li>
+<li>It does not sell your information, show ads, or use it to train AI or machine learning models.</li>
+</ul>
+
+<h2 id="information">Information the app handles</h2>
+
+<h3>Google user data</h3>
+<p>When you first use the command, the app asks you to authorize access to your Google account through Google's
+standard consent screen. It requests one permission:</p>
+<p><code>https://www.googleapis.com/auth/drive.file</code></p>
+<p>This is per-file access to Google Drive. It lets the app see and manage only files that the app itself created
+for you, and does not give access to your other Drive files. The app uses it to:</p>
+<ul>
+<li>create a new Google Sheet, in the Drive folder the operator configured, when you run the command; and</li>
+<li>look up the names of spreadsheets that the app created in that folder, so that it does not create two sheets with the same name.</li>
+</ul>
+<p>The app does not request your email address, name, or profile information, and does not read the contents of
+any spreadsheet. The Google user data the app stores is a <strong>refresh token</strong>, which lets it act on your
+behalf until you revoke access. It also obtains short-lived access tokens when needed; these are not stored.</p>
+
+<h3>Slack information</h3>
+<ul>
+<li><strong>Your Slack user ID.</strong> Slack sends it with each command. The app uses it to find your saved Google authorization, and stores it together with that authorization.</li>
+<li><strong>The text you type after the command</strong> (the sheet name). It is used to name the spreadsheet and is not stored by the app.</li>
+<li><strong>A temporary reply address</strong> that Slack provides with each command. The app uses it to answer you and does not store it.</li>
+</ul>
+<p>The app does not read messages, channels, or any other Slack content.</p>
+
+<h3>Temporary sign-in records</h3>
+<p>While you are signing in with Google, the app keeps a short-lived record containing a one-time verification value
+(stored only as a hash), your Slack user ID, and a one-time code that protects the sign-in. These records expire
+after 10 minutes. They are deleted when used, and any expired ones are cleared when a later sign-in request is made.</p>
+
+<h3>Operational logs</h3>
+<p>The app writes logs so that it can run and be troubleshot. They record that a command was received (the command
+name only, never what you typed), the method, path, status, and duration of web requests, and error messages. They do
+not include sheet names, tokens, sign-in codes, or Google account details. The hosting platform may keep these logs
+under its own practices.</p>
+
+<h2 id="use">How the information is used</h2>
+<ul>
+<li>To create the spreadsheets you request and to post the result in Slack. The new spreadsheet's name and link are posted in the Slack channel where you ran the command, so members of that channel can see them.</li>
+<li>To remember your Google authorization so that you only need to sign in once.</li>
+<li>To keep the app secure and working.</li>
+</ul>
+<p>The app does not use your information for any other purpose, including advertising, profiling, or training
+AI or machine learning models.</p>
+
+<h2 id="limited-use">Google API Services User Data Policy</h2>
+<p>The app's use and transfer to any other app of information received from Google APIs adheres to the
+<a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>,
+including the Limited Use requirements. In particular:</p>
+<ul>
+<li>information from Google is used only to provide the spreadsheet-creation feature described in this policy;</li>
+<li>it is not transferred to others, except as necessary to provide that feature, to comply with applicable law, or as part of a merger, acquisition, or sale of assets with notice to users;</li>
+<li>it is not used for serving advertisements;</li>
+<li>it is not read by people, except with your affirmative consent, for security purposes such as investigating abuse, to comply with applicable law, or for the app's internal operations when the data has been aggregated and anonymized; and</li>
+<li>it is not used to develop, improve, or train generalized AI or machine learning models.</li>
+</ul>
+
+<h2 id="sharing">Sharing</h2>
+<p>The app does not sell or rent your information. It communicates only with:</p>
+<ul>
+<li><strong>Google</strong>, to create spreadsheets and to refresh your authorization;</li>
+<li><strong>Slack</strong>, to receive your commands and send replies; and</li>
+<li><strong>the hosting provider</strong> that runs the app (currently Hyades, a hosting service for the MIT community at hyades.mit.edu), which stores the app's data on its infrastructure.</li>
+</ul>
+<p>Information may also be disclosed if required by law.</p>
+
+<h2 id="security">Storage and security</h2>
+<p>Refresh tokens are encrypted before they are stored (AES-256-GCM) and are tied to your Slack user ID. The encryption
+key is kept separately from the stored data. Connections to the app, to Google, and to Slack use HTTPS or encrypted
+WebSocket connections. No system is perfectly secure, so these measures reduce risk but cannot guarantee safety. The
+operator administers the app and holds its encryption key. The app's source code is public at
+<a href="https://github.com/adamshire123/slack-sheets">github.com/adamshire123/slack-sheets</a>.</p>
+
+<h2 id="retention">Retention and deletion</h2>
+<ul>
+<li>Your refresh token is kept until you revoke access, the operator removes it, or the app is shut down.</li>
+<li>If you revoke access in your Google account, the stored token stops working immediately. The app deletes it the next time it detects that Google has rejected it, and you can ask the operator to delete it sooner.</li>
+<li>Temporary sign-in records expire after 10 minutes, as described above.</li>
+<li>Spreadsheets that the app created belong to your Google account. Deleting them, or removing the app's access, is done in Google Drive and is not affected by this policy.</li>
+</ul>
+
+<h2 id="choices">Your choices</h2>
+<ul>
+<li><strong>Revoke access</strong> at any time at <a href="https://myaccount.google.com/permissions">myaccount.google.com/permissions</a>: find the app and choose to remove access.</li>
+<li><strong>Request deletion</strong> of the information stored about you by contacting the operator (see <a href="#contact">Contact</a>). Do not post your Slack user ID publicly; the operator will tell you how to share it.</li>
+<li><strong>Stop using the app</strong> by not running the command.</li>
+</ul>
+
+<h2 id="children">Children</h2>
+<p>The app is intended for members of a Slack workspace and is not directed to children under 13.</p>
+
+<h2 id="changes">Changes to this policy</h2>
+<p>If this policy changes, the new version will be posted at this address with a new effective date. The app's
+use of Google user data will remain limited to the practices described here.</p>
+
+<h2 id="contact">Contact</h2>
+<p>Questions, requests to delete your information, or concerns about this policy: open an issue at
+<a href="https://github.com/adamshire123/slack-sheets/issues">github.com/adamshire123/slack-sheets/issues</a>.
+Issues are public, so do not post your Slack user ID, tokens, or other personal details there. Say that you have a
+privacy request, and the operator will reply to arrange a way to share what is needed.</p>
+</main>
+
+<footer>
+<a href="index.html">Home</a> &middot; <a href="privacy.html">Privacy Policy</a> &middot; <a href="terms.html">Terms of Service</a>
+</footer>
+</body>
+</html>

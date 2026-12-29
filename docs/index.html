@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="Slack Sheets creates a Google Sheet from a Slack command. It asks for per-file Google Drive access and does not read your files.">
+<title>Slack Sheets</title>
+<style>
+body { font: 16px/1.6 system-ui, -apple-system, "Segoe UI", sans-serif; max-width: 46rem; margin: 2rem auto; padding: 0 1rem; color: #1f2328; background: #fff; }
+h1, h2 { line-height: 1.25; }
+h2 { margin-top: 2rem; }
+nav { margin-bottom: 1.5rem; }
+nav a { margin-right: 1rem; }
+code { background: #f0f2f5; padding: 0.1em 0.3em; border-radius: 3px; }
+a { color: #0b57d0; }
+footer { margin-top: 3rem; padding-top: 1rem; border-top: 1px solid #d0d7de; font-size: 0.95rem; }
+</style>
+</head>
+<body>
+<nav aria-label="Site">
+<a href="index.html">Home</a>
+<a href="privacy.html">Privacy Policy</a>
+<a href="terms.html">Terms of Service</a>
+</nav>
+
+<main>
+<h1>Slack Sheets</h1>
+<p>Slack Sheets lets people in a Slack workspace create a new Google Sheet with a single command, without
+leaving Slack. It is built for a team that needs to spin up spreadsheets quickly and keep them together in one
+shared Google Drive folder.</p>
+
+<h2>How it works</h2>
+<ol>
+<li>In Slack, type <code>/new-sheet Sheet Name</code>.</li>
+<li>The first time, the app sends you a private link to Google's consent screen, where you choose whether to allow access.</li>
+<li>The app creates a spreadsheet with that name in your Google Drive, in the team's shared folder, and posts the link in the channel.</li>
+</ol>
+
+<h2>What it accesses, and why</h2>
+<p>The app asks for one Google permission: <code>https://www.googleapis.com/auth/drive.file</code>. This is per-file
+access to Google Drive, so the app can see and manage only the files it created itself. The app uses it for two things:</p>
+<ul>
+<li>to create the spreadsheet you asked for; and</li>
+<li>to check the names of spreadsheets it already created in the folder, so that it does not make two with the same name.</li>
+</ul>
+<p>The app cannot open your other Drive files, does not read the contents of your spreadsheets, and does not ask
+for your email address or profile. From Slack, it uses only your Slack user ID and the text you type after the command.</p>
+<p>The app stores one encrypted Google credential per user so that you only need to sign in once. You can remove its
+access at any time at <a href="https://myaccount.google.com/permissions">myaccount.google.com/permissions</a>.</p>
+
+<h2>Learn more</h2>
+<ul>
+<li><a href="privacy.html">Privacy Policy</a>: exactly what information is handled, how it is used, stored, and shared, and how to delete it.</li>
+<li><a href="terms.html">Terms of Service</a>: the rules for using the app.</li>
+<li><a href="https://github.com/adamshire123/slack-sheets">Source code</a>: the app is open source, so you can see how it works.</li>
+</ul>
+
+<h2>Contact</h2>
+<p>Questions or requests: open an issue at
+<a href="https://github.com/adamshire123/slack-sheets/issues">github.com/adamshire123/slack-sheets/issues</a>.
+Issues are public, so please do not post personal details there.</p>
+</main>
+
+<footer>
+Slack Sheets is run by the GitHub user <a href="https://github.com/adamshire123">adamshire123</a>.
+<a href="privacy.html">Privacy Policy</a> &middot; <a href="terms.html">Terms of Service</a>
+</footer>
+</body>
+</html>
