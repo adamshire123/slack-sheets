@@ -326,10 +326,27 @@ receiver.router.get("/oauth2callback", async (req, res) => {
 });
 
 
+// One line per request, so it is visible whether Slack's requests arrive and what status they get
+// (Bolt itself only logs failures it detects, and Express answers unknown paths silently).
+// Query strings, header values, and bodies are never logged: they can hold OAuth codes and signatures.
+function logRequest(req, res) {
+    const started = Date.now();
+    res.on("finish", () => {
+        console.log(JSON.stringify({
+            request: `${req.method} ${req.url.split("?")[0].slice(0, 200)}`,
+            status: res.statusCode,
+            ms: Date.now() - started,
+            slackHeaders: Boolean(req.headers["x-slack-signature"] && req.headers["x-slack-request-timestamp"]),
+            userAgent: String(req.headers["user-agent"] ?? "").slice(0, 100),
+        }));
+    });
+}
+
 async function start() {
     try {
         await app.init();
-        await app.start(Number(PORT));
+        const server = await app.start(Number(PORT));
+        server.prependListener("request", logRequest);
     } catch (err) {
         console.error("Failed to start Slack app:", err.message);
         process.exitCode = 1;

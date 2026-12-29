@@ -102,6 +102,19 @@ credential is stored.
 
 Anything pushed to `main` that passes the tests is deployed, so protect that branch.
 
+### Troubleshooting
+
+Each request is logged as one JSON line with its method, path, status, and whether it carried
+Slack's signature headers. Query strings, header values, and bodies are never logged, since they
+can hold OAuth codes and signatures. On Hyades, read them with `logs NAME`.
+
+- `POST /new-sheet`, status `200`, `slackHeaders: true`: a healthy Slack command.
+- `POST /new-sheet`, status `401`: Slack's signature check failed. Bolt also logs the reason
+  (`Signature mismatch`, `Timestamp is too old`, or `Some headers are missing`).
+- `POST /some-other-path`, status `404`: the Request URL in Slack's slash command settings has
+  the wrong path. It must end in `/new-sheet`.
+- No line at all when you run the command: the request isn't reaching the app.
+
 ## Security
 
 - Slack requests are verified by Bolt using the signing secret.

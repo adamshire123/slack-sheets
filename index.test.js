@@ -17,6 +17,7 @@ async function createFixture(t, { validBotToken = true, env = {}, tunnelFails = 
     const messages = [];
     const errors = [];
     const warnings = [];
+    const logs = [];
     const encodedKey = crypto.randomBytes(32).toString("base64");
     const key = security.loadEncryptionKey(encodedKey);
     const state = {
@@ -136,7 +137,7 @@ async function createFixture(t, { validBotToken = true, env = {}, tunnelFails = 
             },
         },
         console: {
-            log() {}, warn(...args) { warnings.push(args.join(" ")); },
+            log(...args) { logs.push(args.join(" ")); }, warn(...args) { warnings.push(args.join(" ")); },
             error(...args) { errors.push(args.join(" ")); },
         },
     });
@@ -192,7 +193,7 @@ async function createFixture(t, { validBotToken = true, env = {}, tunnelFails = 
     // The authorization link is the last token of the ephemeral message sent to the user.
     const authorizationState = (message) => new URL(message.text.match(/https:\/\/\S+$/)[0]).searchParams.get("state");
     return {
-        send, messages, errors, warnings, state, sql, waitForMessages, baseUrl, forwarded, context,
+        send, messages, errors, warnings, logs, state, sql, waitForMessages, baseUrl, forwarded, context,
         key, storeToken, callback, authorizationState,
     };
 }
@@ -351,6 +352,44 @@ test("unexpected failures are logged but not echoed to Slack", async (t) => {
     assert.match(fixture.messages[1].text, /Error creating sheet/);
     assert.ok(!fixture.messages[1].text.includes("internal detail"));
     assert.ok(fixture.errors.some(error => error.includes("internal detail")));
+});
+
+test("each request is logged with its path and status, without query strings or secrets", async (t) => {
+    const fixture = await createFixture(t);
+    const requestLogs = () => fixture.logs.filter(line => line.startsWith('{"request"')).map(line => JSON.parse(line));
+    const waitForLog = async (request, status) => {
+        for (let attempt = 0; attempt < 100; attempt++) {
+            const found = requestLogs().find(entry => entry.request === request && entry.status === status);
+            if (found) return found;
+            await setTimeout(10);
+        }
+        assert.fail(`no log line for ${request} -> ${status}; saw ${JSON.stringify(requestLogs())}`);
+    };
+
+    assert.equal((await fixture.send({ text: " " })).status, 200);
+    const signed = await waitForLog("POST /new-sheet", 200);
+    assert.equal(signed.slackHeaders, true);
+    assert.equal(typeof signed.ms, "number");
+
+    // A request with no Slack headers is visible and distinguishable from a real Slack request.
+    const bare = await fetch(`${fixture.baseUrl}/new-sheet`, { method: "POST", headers: { "User-Agent": "probe-agent" }, body: "a=b" });
+    assert.equal(bare.status, 401);
+    const unsigned = await waitForLog("POST /new-sheet", 401);
+    assert.equal(unsigned.slackHeaders, false);
+    assert.equal(unsigned.userAgent, "probe-agent");
+
+    // A wrong path, which Express answers silently, is now visible too.
+    assert.equal((await fetch(`${fixture.baseUrl}/slack/events`, { method: "POST", body: "a=b" })).status, 404);
+    await waitForLog("POST /slack/events", 404);
+
+    // OAuth callbacks are logged by path only.
+    await fixture.callback({ code: "SECRET-CODE", state: "SECRET-STATE" });
+    await waitForLog("GET /oauth2callback", 400);
+
+    const everything = fixture.logs.join("\n");
+    for (const secret of ["SECRET-CODE", "SECRET-STATE", "v0=", "test-signing-secret", "test-bot-token"]) {
+        assert.ok(!everything.includes(secret), `logs leaked ${secret}`);
+    }
 });
 
 test("startup fails without a valid token encryption key", async (t) => {
