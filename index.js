@@ -3,20 +3,51 @@ import { DuckDBInstance } from "@duckdb/node-api";
 import { forward } from "@ngrok/express";
 import { google } from "googleapis";
 import dotenv from "dotenv";
+import {
+    createOAuthState,
+    decryptToken,
+    encryptToken,
+    escapeDriveQueryValue,
+    escapeSlackText,
+    hashOAuthState,
+    loadEncryptionKey,
+} from "./security.js";
 
 dotenv.config();
 
+// The public origin Slack and Google use to reach this app. When unset, a local
+// ngrok tunnel is started instead and its URL is used.
+function parsePublicUrl(value) {
+    if (!value) return undefined;
+    let url;
+    try {
+        url = new URL(value);
+    } catch {
+        url = undefined;
+    }
+    const isLocal = url && ["localhost", "127.0.0.1"].includes(url.hostname);
+    if (!url || (url.protocol !== "https:" && !(isLocal && url.protocol === "http:")) ||
+        url.pathname !== "/" || url.search || url.hash || url.username || url.password) {
+        throw new Error("PUBLIC_URL must be an https URL with no path, such as https://example.sipb.cloud");
+    }
+    return url.origin;
+}
+
 const PORT = process.env.PORT || 3000;
-let baseUrl;
+let baseUrl = parsePublicUrl(process.env.PUBLIC_URL?.trim());
 const SHARED_FOLDER_ID = process.env.GOOGLE_FOLDER_ID;
 const TRACKING_SPREADSHEET_ID = process.env.TRACKING_SPREADSHEET_ID;
 const TRACKING_SHEET_TAB = process.env.TRACKING_SHEET_TAB || "Sheet1";
 const SLACK_BOT_TOKEN = process.env.SLACK_BOT_TOKEN;
 const SLACK_SIGNING_SECRET = process.env.SLACK_SIGNING_SECRET;
+const MAX_SHEET_NAME_LENGTH = 100;
+const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
+const MAX_OAUTH_STATE_LENGTH = 128;
 
 if (!SLACK_BOT_TOKEN || !SLACK_SIGNING_SECRET) {
     throw new Error("SLACK_BOT_TOKEN and SLACK_SIGNING_SECRET must be configured");
 }
+const tokenKey = loadEncryptionKey(process.env.TOKEN_ENCRYPTION_KEY);
 
 const receiver = new ExpressReceiver({
     signingSecret: SLACK_SIGNING_SECRET,
@@ -39,9 +70,15 @@ try {
     await setupConnection.run(`
   CREATE TABLE IF NOT EXISTS user_tokens (
     slack_user_id TEXT PRIMARY KEY,
-    access_token TEXT,
-    refresh_token TEXT,
-    expiry_date BIGINT
+    refresh_token TEXT NOT NULL
+  )
+`);
+    await setupConnection.run(`
+  CREATE TABLE IF NOT EXISTS oauth_states (
+    state_hash TEXT PRIMARY KEY,
+    slack_user_id TEXT NOT NULL,
+    code_verifier TEXT NOT NULL,
+    expires_at BIGINT NOT NULL
   )
 `);
 } finally {
@@ -57,20 +94,13 @@ async function withConnection(operation) {
     }
 }
 
-async function saveTokens(slackUserId, tokens) {
+async function saveTokens(slackUserId, refreshToken) {
     await withConnection((connection) => connection.run(`
-    INSERT INTO user_tokens (slack_user_id, access_token, refresh_token, expiry_date)
-    VALUES (?, ?, ?, ?)
+    INSERT INTO user_tokens (slack_user_id, refresh_token)
+    VALUES (?, ?)
     ON CONFLICT(slack_user_id) DO UPDATE SET
-      access_token=excluded.access_token,
-      refresh_token=excluded.refresh_token,
-      expiry_date=excluded.expiry_date
-  `, [
-        slackUserId,
-        tokens.access_token ?? null,
-        tokens.refresh_token ?? null,
-        tokens.expiry_date ?? null,
-    ]));
+      refresh_token=excluded.refresh_token
+  `, [slackUserId, encryptToken(tokenKey, refreshToken, slackUserId)]));
 }
 
 async function deleteTokens(slackUserId) {
@@ -78,24 +108,47 @@ async function deleteTokens(slackUserId) {
         connection.run("DELETE FROM user_tokens WHERE slack_user_id = ?", [slackUserId]));
 }
 
-// Get tokens
 async function getTokens(slackUserId) {
     return withConnection(async (connection) => {
         const reader = await connection.runAndReadAll(
-            `SELECT * FROM user_tokens WHERE slack_user_id = ?`,
+            `SELECT refresh_token FROM user_tokens WHERE slack_user_id = ?`,
             [slackUserId]
         );
         const row = reader.getRowObjects()[0];
-        if (!row) return null;
-        const expiryDate = row.expiry_date === null ? null : Number(row.expiry_date);
-        if (expiryDate !== null && !Number.isSafeInteger(expiryDate)) {
-            throw new Error("Stored token expiry date is invalid");
+        if (!row?.refresh_token) return null;
+        try {
+            return { refresh_token: decryptToken(tokenKey, row.refresh_token, slackUserId) };
+        } catch (err) {
+            // Treated as unauthorized; the row is overwritten when the user authorizes again.
+            console.warn(`${err.message}; requesting authorization again.`);
+            return null;
         }
-        return {
-            access_token: row.access_token,
-            refresh_token: row.refresh_token,
-            expiry_date: expiryDate,
-        };
+    });
+}
+
+// A user has at most one pending authorization, so the table can't grow unbounded.
+async function storeOAuthState(stateHash, slackUserId, codeVerifier) {
+    await withConnection(async (connection) => {
+        await connection.run(
+            "DELETE FROM oauth_states WHERE expires_at <= ? OR slack_user_id = ?",
+            [Date.now(), slackUserId]
+        );
+        await connection.run(
+            "INSERT INTO oauth_states (state_hash, slack_user_id, code_verifier, expires_at) VALUES (?, ?, ?, ?)",
+            [stateHash, slackUserId, codeVerifier, Date.now() + OAUTH_STATE_TTL_MS]
+        );
+    });
+}
+
+// Deleting and reading in one statement makes each state usable exactly once.
+async function consumeOAuthState(state) {
+    return withConnection(async (connection) => {
+        const reader = await connection.runAndReadAll(
+            "DELETE FROM oauth_states WHERE state_hash = ? AND expires_at > ? " +
+            "RETURNING slack_user_id, code_verifier",
+            [hashOAuthState(state), Date.now()]
+        );
+        return reader.getRowObjects()[0] ?? null;
     });
 }
 
@@ -111,11 +164,17 @@ function getOAuthClient() {
 const SCOPES = ["https://www.googleapis.com/auth/drive.file"];
 
 async function requestAuthorization(slackUserId, respond, message) {
-    const authUrl = getOAuthClient().generateAuthUrl({
+    const oauth2Client = getOAuthClient();
+    const { state, stateHash } = createOAuthState();
+    const { codeVerifier, codeChallenge } = await oauth2Client.generateCodeVerifierAsync();
+    await storeOAuthState(stateHash, slackUserId, codeVerifier);
+    const authUrl = oauth2Client.generateAuthUrl({
         access_type: "offline",
         prompt: "consent",
         scope: SCOPES,
-        state: slackUserId,
+        state,
+        code_challenge_method: "S256",
+        code_challenge: codeChallenge,
     });
     await respond({
         response_type: "ephemeral",
@@ -145,11 +204,19 @@ app.command("/new-sheet", async ({ command, ack, respond }) => {
         await respond(msg);
         return;
     }
+    if (sheetName.length > MAX_SHEET_NAME_LENGTH || /[\u0000-\u001f\u007f]/.test(sheetName)) {
+        await respond({
+            response_type: "ephemeral",
+            text: `:warning: Sheet names can be at most ${MAX_SHEET_NAME_LENGTH} characters and can't contain control characters.`,
+        });
+        return;
+    }
+    const displayName = escapeSlackText(sheetName);
 
     // Send a message in the channel that the request is being processed
     const startMsg = {
         response_type: "ephemeral",
-        text: `🕒 Creating your sheet *${sheetName}*...`,
+        text: `🕒 Creating your sheet *${displayName}*...`,
     };
     try {
         await respond(startMsg);
@@ -182,14 +249,14 @@ app.command("/new-sheet", async ({ command, ack, respond }) => {
 
         // Check for existing sheet
         const existingFiles = await drive.files.list({
-            q: `'${SHARED_FOLDER_ID}' in parents and name='${sheetName}' and mimeType='application/vnd.google-apps.spreadsheet'`,
+            q: `'${SHARED_FOLDER_ID}' in parents and name='${escapeDriveQueryValue(sheetName)}' and mimeType='application/vnd.google-apps.spreadsheet'`,
             fields: "files(id, name)",
         });
 
         if (existingFiles.data.files.length > 0) {
             const msg = {
                 response_type: "ephemeral",
-                text: `⚠️ A sheet named *${sheetName}* already exists.`,
+                text: `⚠️ A sheet named *${displayName}* already exists.`,
             };
             await respond(msg);
             return;
@@ -207,30 +274,40 @@ app.command("/new-sheet", async ({ command, ack, respond }) => {
 
         const msg = {
             response_type: "in_channel",
-            text: `:page_facing_up: New sheet created *${sheetName}*: ${file.data.webViewLink}`,
+            text: `:page_facing_up: New sheet created *${displayName}*: ${file.data.webViewLink}`,
         };
         await respond(msg);
     } catch (err) {
         console.error("Error creating sheet:", err.message);
         const errMsg = {
             response_type: "ephemeral",
-            text: `Error creating sheet: ${err.message}`,
+            text: "Error creating sheet. Please try again, and ask the app administrator to check the logs if it keeps failing.",
         };
         await respond(errMsg);
     }
 });
 
-// OAuth2 callback
+// OAuth2 callback: Google redirects here with the one-time state created in requestAuthorization
 receiver.router.get("/oauth2callback", async (req, res) => {
-    const code = req.query.code;
-    const slackUserId = req.query.state;
+    const { code, state, error } = req.query;
+    if (typeof state !== "string" || !state || state.length > MAX_OAUTH_STATE_LENGTH) {
+        return res.status(400).send("Missing or invalid state");
+    }
 
-    if (!code || !slackUserId) return res.status(400).send("Missing code or state");
-
-    const oauth2Client = getOAuthClient();
     try {
-        const { tokens } = await oauth2Client.getToken(code);
-        await saveTokens(slackUserId, tokens);
+        const pending = await consumeOAuthState(state);
+        if (!pending) {
+            return res.status(400).send("This authorization link is invalid or has expired. Run /new-sheet again.");
+        }
+        if (error || typeof code !== "string" || !code) {
+            return res.status(400).send("Google authorization was not granted. Run /new-sheet to try again.");
+        }
+
+        const { tokens } = await getOAuthClient().getToken({ code, codeVerifier: pending.code_verifier });
+        if (!tokens.refresh_token) {
+            return res.status(400).send("Google did not return offline access. Run /new-sheet to try again.");
+        }
+        await saveTokens(pending.slack_user_id, tokens.refresh_token);
         res.send("✅ Authorization successful! You can now use /new-sheet in Slack.");
     } catch (err) {
         console.error("Failed to get Google tokens:", err.message);
@@ -248,15 +325,19 @@ async function start() {
         process.exitCode = 1;
         return;
     }
-    try {
-        const tunnel = await forward(Number(PORT));
-        baseUrl = tunnel.url;
-        console.log(`Available at: ${baseUrl}`);
-        console.log(`Slack Request URL: ${baseUrl}/new-sheet`);
-        console.log(`Google OAuth redirect URI: ${baseUrl}/oauth2callback`);
-    } catch (err) {
-        console.error("Failed to start ngrok tunnel:", err.message);
+    if (!baseUrl) {
+        try {
+            baseUrl = (await forward(Number(PORT))).url;
+        } catch (err) {
+            console.error(`Failed to start ngrok tunnel: ${err.message}. Set PUBLIC_URL, or NGROK_AUTHTOKEN for local development.`);
+            process.exitCode = 1;
+            await app.stop();
+            return;
+        }
     }
+    console.log(`Available at: ${baseUrl}`);
+    console.log(`Slack Request URL: ${baseUrl}/new-sheet`);
+    console.log(`Google OAuth redirect URI: ${baseUrl}/oauth2callback`);
 }
 
 await start();
