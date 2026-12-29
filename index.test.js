@@ -1,23 +1,27 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
-import { createServer } from "node:http";
+import { createServer, request as httpRequest } from "node:http";
 import { readFile } from "node:fs/promises";
 import { setTimeout } from "node:timers/promises";
 import { test } from "node:test";
 import vm from "node:vm";
-import { App, ExpressReceiver } from "@slack/bolt";
+import { App } from "@slack/bolt";
 import { DuckDBInstance } from "@duckdb/node-api";
 import { google } from "googleapis";
+import { WebSocketServer } from "ws";
 import * as security from "./security.js";
 
 const source = await readFile(new URL("./index.js", import.meta.url), "utf8");
-const signingSecret = "test-signing-secret";
 
-async function createFixture(t, { validBotToken = true, env = {}, tunnelFails = false } = {}) {
+// Runs index.js against a fake Slack: a local WebSocket server stands in for Slack's Socket Mode
+// endpoint, and the real Bolt Socket Mode client connects to it, so commands travel the same
+// path they do in production. Slack's HTTP API and Google are mocked.
+async function createFixture(t, { validBotToken = true, validAppToken = true, env = {}, tunnelFails = false } = {}) {
     const messages = [];
     const errors = [];
     const warnings = [];
     const logs = [];
+    const events = [];
     const encodedKey = crypto.randomBytes(32).toString("base64");
     const key = security.loadEncryptionKey(encodedKey);
     const state = {
@@ -26,13 +30,33 @@ async function createFixture(t, { validBotToken = true, env = {}, tunnelFails = 
     };
     let app;
     let db;
-    let baseUrl;
+    let httpServer;
+    let httpPort;
+    let tunnel;
     let forwarded = false;
+    let socket;
+    const pendingAcks = new Map();
     const logger = {
         setLevel() {}, getLevel() { return "error"; }, setName() {},
         debug() {}, info() {}, warn() {}, error() {},
     };
 
+    const slack = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    await new Promise((resolve) => slack.once("listening", resolve));
+    const slackUrl = `ws://127.0.0.1:${slack.address().port}/link`;
+    slack.on("connection", (connection) => {
+        socket = connection;
+        events.push("slack-connected");
+        connection.on("message", (data) => {
+            const ack = JSON.parse(data.toString());
+            pendingAcks.get(ack.envelope_id)?.(ack);
+        });
+        connection.send(JSON.stringify({
+            type: "hello", num_connections: 1, debug_info: { host: "test" }, connection_info: { app_id: "A_TEST" },
+        }));
+    });
+
+    const json = (body) => new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json" } });
     class TestApp extends App {
         constructor(options) {
             super({
@@ -41,11 +65,12 @@ async function createFixture(t, { validBotToken = true, env = {}, tunnelFails = 
                 clientOptions: {
                     fetch: async (url, options) => {
                         if (String(url).endsWith("/auth.test")) {
-                            return new Response(JSON.stringify(validBotToken
+                            return json(validBotToken
                                 ? { ok: true, bot_id: "B_TEST", user_id: "U_BOT" }
-                                : { ok: false, error: "invalid_auth" }), {
-                                headers: { "Content-Type": "application/json" },
-                            });
+                                : { ok: false, error: "invalid_auth" });
+                        }
+                        if (String(url).endsWith("/apps.connections.open")) {
+                            return json(validAppToken ? { ok: true, url: slackUrl } : { ok: false, error: "invalid_auth" });
                         }
                         assert.equal(String(url), "https://example.test/response");
                         messages.push(JSON.parse(options.body));
@@ -54,12 +79,6 @@ async function createFixture(t, { validBotToken = true, env = {}, tunnelFails = 
                 },
             });
             app = this;
-        }
-        async start(port) {
-            assert.equal(port, 0);
-            const server = await super.start({ port, host: "127.0.0.1" });
-            baseUrl = `http://127.0.0.1:${server.address().port}`;
-            return server;
         }
         async stop() {
             if (this.stopped) return;
@@ -90,13 +109,25 @@ async function createFixture(t, { validBotToken = true, env = {}, tunnelFails = 
     }
     const exports = {
         "./security.js": security,
-        "@slack/bolt": { App: TestApp, ExpressReceiver },
+        "@slack/bolt": { App: TestApp },
+        "node:http": {
+            createServer: (handler) => {
+                httpServer = createServer(handler);
+                httpServer.once("listening", () => {
+                    httpPort = httpServer.address().port;
+                    events.push("http-listening");
+                });
+                return httpServer;
+            },
+        },
         "@ngrok/express": {
             forward: async (port) => {
                 assert.equal(port, 0);
                 forwarded = true;
+                events.push("tunnel");
                 if (tunnelFails) throw new Error("tunnel unavailable");
-                return { url: baseUrl };
+                tunnel = { url: `http://127.0.0.1:${httpPort}`, closed: false, async close() { tunnel.closed = true; } };
+                return tunnel;
             },
         },
         googleapis: {
@@ -132,7 +163,7 @@ async function createFixture(t, { validBotToken = true, env = {}, tunnelFails = 
         URL,
         process: {
             env: {
-                PORT: "0", SLACK_BOT_TOKEN: "test-bot-token", SLACK_SIGNING_SECRET: signingSecret,
+                PORT: "0", SLACK_BOT_TOKEN: "xoxb-test-bot-token", SLACK_APP_TOKEN: "xapp-test-app-token",
                 TOKEN_ENCRYPTION_KEY: encodedKey, ...env,
             },
         },
@@ -149,7 +180,10 @@ async function createFixture(t, { validBotToken = true, env = {}, tunnelFails = 
         }, { context });
     });
     t.after(async () => {
-        if (baseUrl) await app.stop();
+        await app?.stop();
+        for (const client of slack.clients) client.terminate();
+        await new Promise((resolve) => slack.close(resolve));
+        if (httpServer?.listening) await new Promise((resolve) => httpServer.close(resolve));
         db?.closeSync();
     });
     await module.evaluate();
@@ -162,22 +196,25 @@ async function createFixture(t, { validBotToken = true, env = {}, tunnelFails = 
             connection.closeSync();
         }
     };
-    const send = async ({ text = "Test Sheet", signature, timestamp = String(Math.floor(Date.now() / 1000)) } = {}) => {
-        const body = new URLSearchParams({
-            command: "/new-sheet", team_id: "T_TEST", user_id: "U_TEST",
-            channel_id: "C_TEST", text, response_url: "https://example.test/response",
-        }).toString();
-        const signed = "v0=" + crypto.createHmac("sha256", signingSecret)
-            .update(`v0:${timestamp}:${body}`).digest("hex");
-        return fetch(`${baseUrl}/new-sheet`, {
-            method: "POST",
-            headers: {
-                "Content-Type": "application/x-www-form-urlencoded",
-                "X-Slack-Request-Timestamp": timestamp,
-                "X-Slack-Signature": signature ?? signed,
-            },
-            body,
+    // Delivers a slash command the way Slack does over Socket Mode and resolves with the ack
+    // the app sends back, which Slack requires within 3 seconds.
+    const send = async ({ text = "Test Sheet", command = "/new-sheet", userId = "U_TEST" } = {}) => {
+        assert.ok(socket, "the app never connected to Slack");
+        const envelopeId = crypto.randomUUID();
+        const acked = new Promise((resolve, reject) => {
+            const timer = globalThis.setTimeout(() => reject(new Error("no ack within 3 seconds")), 3000);
+            pendingAcks.set(envelopeId, (ack) => { clearTimeout(timer); resolve(ack); });
         });
+        socket.send(JSON.stringify({
+            envelope_id: envelopeId,
+            type: "slash_commands",
+            accepts_response_payload: true,
+            payload: {
+                command, text, team_id: "T_TEST", user_id: userId, channel_id: "C_TEST",
+                api_app_id: "A_TEST", response_url: "https://example.test/response", trigger_id: "trigger-test",
+            },
+        }));
+        return acked;
     };
     const waitForMessages = async (count) => {
         for (let attempt = 0; attempt < 100 && messages.length < count; attempt++) {
@@ -189,26 +226,37 @@ async function createFixture(t, { validBotToken = true, env = {}, tunnelFails = 
         "INSERT INTO user_tokens (slack_user_id, refresh_token) VALUES (?, ?)",
         userId, security.encryptToken(encryptionKey, refreshToken, userId),
     );
-    const callback = (params) => fetch(`${baseUrl}/oauth2callback?${new URLSearchParams(params)}`);
+    const baseUrl = () => (httpPort ? `http://127.0.0.1:${httpPort}` : undefined);
+    const callback = (params) => fetch(`${baseUrl()}/oauth2callback?${new URLSearchParams(params)}`);
     // The authorization link is the last token of the ephemeral message sent to the user.
     const authorizationState = (message) => new URL(message.text.match(/https:\/\/\S+$/)[0]).searchParams.get("state");
     return {
-        send, messages, errors, warnings, logs, state, sql, waitForMessages, baseUrl, forwarded, context,
-        key, storeToken, callback, authorizationState,
+        send, messages, errors, warnings, logs, events, state, sql, waitForMessages, forwarded, context,
+        key, storeToken, callback, authorizationState, baseUrl, slack,
+        get tunnel() { return tunnel; },
+        get connected() { return Boolean(socket); },
     };
 }
 
-test("Bolt rejects forged and stale requests before command processing", async (t) => {
+test("the HTTP server has no command endpoint, so commands can't be forged over HTTP", async (t) => {
     const fixture = await createFixture(t);
-    assert.equal((await fixture.send({ signature: `v0=${"0".repeat(64)}` })).status, 401);
-    assert.equal((await fixture.send({ timestamp: String(Math.floor(Date.now() / 1000) - 600) })).status, 401);
+    const forged = new URLSearchParams({
+        command: "/new-sheet", text: "Forged", user_id: "U_VICTIM", response_url: "https://example.test/response",
+    });
+    for (const [method, path] of [["POST", "/new-sheet"], ["POST", "/slack/events"], ["POST", "/oauth2callback"], ["GET", "/"]]) {
+        const response = await fetch(`${fixture.baseUrl()}${path}`, { method, ...(method === "POST" && { body: forged }) });
+        assert.equal(response.status, 404, `${method} ${path}`);
+    }
+    await setTimeout(50);
     assert.equal(fixture.messages.length, 0);
     assert.equal(fixture.state.created, 0);
+    assert.equal((await fixture.sql("SELECT * FROM oauth_states")).length, 0);
 });
 
-test("Bolt acknowledges commands and sends the usage hint through respond", async (t) => {
+test("commands are acknowledged over the socket and answered through respond", async (t) => {
     const fixture = await createFixture(t);
-    assert.equal((await fixture.send({ text: " " })).status, 200);
+    const ack = await fixture.send({ text: " " });
+    assert.ok(ack.envelope_id);
     await fixture.waitForMessages(1);
     assert.match(fixture.messages[0].text, /must provide a sheet name/);
     assert.equal(fixture.messages[0].response_type, "ephemeral");
@@ -216,7 +264,7 @@ test("Bolt acknowledges commands and sends the usage hint through respond", asyn
 
 test("first authorization completes through a random one-time state with PKCE", async (t) => {
     const fixture = await createFixture(t);
-    assert.equal((await fixture.send()).status, 200);
+    await fixture.send();
     await fixture.waitForMessages(2);
     assert.match(fixture.messages[1].text, /Please authorize/);
     const oauthState = fixture.authorizationState(fixture.messages[1]);
@@ -224,7 +272,7 @@ test("first authorization completes through a random one-time state with PKCE", 
     assert.notEqual(oauthState, "U_TEST");
     assert.equal(fixture.state.authOptions.code_challenge_method, "S256");
     assert.equal(fixture.state.authOptions.code_challenge, "test-challenge");
-    assert.equal(fixture.state.redirectUri, `${fixture.baseUrl}/oauth2callback`);
+    assert.equal(fixture.state.redirectUri, `${fixture.baseUrl()}/oauth2callback`);
 
     const pending = await fixture.sql("SELECT * FROM oauth_states");
     assert.equal(pending.length, 1);
@@ -233,6 +281,9 @@ test("first authorization completes through a random one-time state with PKCE", 
 
     const response = await fixture.callback({ code: "test-code", state: oauthState });
     assert.equal(response.status, 200);
+    assert.match(response.headers.get("content-type"), /^text\/plain; charset=utf-8/);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    assert.equal(response.headers.get("x-content-type-options"), "nosniff");
     assert.match(await response.text(), /Authorization successful/);
     assert.deepEqual({ ...fixture.state.tokenRequest }, { code: "test-code", codeVerifier: "test-verifier" });
     const [stored] = await fixture.sql("SELECT * FROM user_tokens WHERE slack_user_id = 'U_TEST'");
@@ -318,7 +369,7 @@ test("undecryptable stored tokens trigger reauthorization without being deleted"
 test("stored Google authorization creates a sheet and posts an in-channel reply", async (t) => {
     const fixture = await createFixture(t);
     await fixture.storeToken("U_TEST", "test-refresh");
-    assert.equal((await fixture.send()).status, 200);
+    await fixture.send();
     await fixture.waitForMessages(2);
     assert.equal(fixture.state.created, 1);
     assert.deepEqual({ ...fixture.state.credentials }, { refresh_token: "test-refresh" });
@@ -354,7 +405,7 @@ test("unexpected failures are logged but not echoed to Slack", async (t) => {
     assert.ok(fixture.errors.some(error => error.includes("internal detail")));
 });
 
-test("each request is logged with its path and status, without query strings or secrets", async (t) => {
+test("commands and HTTP requests are logged without command text, query strings, or secrets", async (t) => {
     const fixture = await createFixture(t);
     const requestLogs = () => fixture.logs.filter(line => line.startsWith('{"request"')).map(line => JSON.parse(line));
     const waitForLog = async (request, status) => {
@@ -366,30 +417,35 @@ test("each request is logged with its path and status, without query strings or 
         assert.fail(`no log line for ${request} -> ${status}; saw ${JSON.stringify(requestLogs())}`);
     };
 
-    assert.equal((await fixture.send({ text: " " })).status, 200);
-    const signed = await waitForLog("POST /new-sheet", 200);
-    assert.equal(signed.slackHeaders, true);
-    assert.equal(typeof signed.ms, "number");
+    // A Slack command is logged by name only, never its text.
+    await fixture.send({ text: "Distinctive Sheet Name" });
+    await fixture.waitForMessages(2);
+    assert.ok(fixture.logs.includes('{"slackCommand":"/new-sheet"}'), JSON.stringify(fixture.logs));
 
-    // A request with no Slack headers is visible and distinguishable from a real Slack request.
-    const bare = await fetch(`${fixture.baseUrl}/new-sheet`, { method: "POST", headers: { "User-Agent": "probe-agent" }, body: "a=b" });
-    assert.equal(bare.status, 401);
-    const unsigned = await waitForLog("POST /new-sheet", 401);
-    assert.equal(unsigned.slackHeaders, false);
-    assert.equal(unsigned.userAgent, "probe-agent");
-
-    // A wrong path, which Express answers silently, is now visible too.
-    assert.equal((await fetch(`${fixture.baseUrl}/slack/events`, { method: "POST", body: "a=b" })).status, 404);
-    await waitForLog("POST /slack/events", 404);
+    // HTTP requests are logged by method, path, and status, so a wrong path is visible.
+    assert.equal((await fetch(`${fixture.baseUrl()}/new-sheet`, { method: "POST", body: "a=b" })).status, 404);
+    assert.equal(typeof (await waitForLog("POST /new-sheet", 404)).ms, "number");
 
     // OAuth callbacks are logged by path only.
     await fixture.callback({ code: "SECRET-CODE", state: "SECRET-STATE" });
     await waitForLog("GET /oauth2callback", 400);
 
     const everything = fixture.logs.join("\n");
-    for (const secret of ["SECRET-CODE", "SECRET-STATE", "v0=", "test-signing-secret", "test-bot-token"]) {
+    for (const secret of ["SECRET-CODE", "SECRET-STATE", "Distinctive Sheet Name", "xoxb-test-bot-token", "xapp-test-app-token"]) {
         assert.ok(!everything.includes(secret), `logs leaked ${secret}`);
     }
+});
+
+test("a malformed request target gets a 400 instead of crashing the handler", async (t) => {
+    const fixture = await createFixture(t);
+    const status = await new Promise((resolve, reject) => {
+        const req = httpRequest({ host: "127.0.0.1", port: new URL(fixture.baseUrl()).port, path: "//[", method: "GET" },
+            (res) => { res.resume(); resolve(res.statusCode); });
+        req.on("error", reject);
+        req.end();
+    });
+    assert.equal(status, 400);
+    assert.equal((await fixture.callback({})).status, 400);
 });
 
 test("startup fails without a valid token encryption key", async (t) => {
@@ -397,9 +453,21 @@ test("startup fails without a valid token encryption key", async (t) => {
     await assert.rejects(createFixture(t, { env: { TOKEN_ENCRYPTION_KEY: "too-short" } }), /TOKEN_ENCRYPTION_KEY/);
 });
 
+test("startup fails clearly when Slack tokens are missing or the wrong kind", async (t) => {
+    await assert.rejects(createFixture(t, { env: { SLACK_APP_TOKEN: "" } }), /SLACK_BOT_TOKEN and SLACK_APP_TOKEN must be configured/);
+    await assert.rejects(createFixture(t, { env: { SLACK_BOT_TOKEN: "" } }), /SLACK_BOT_TOKEN and SLACK_APP_TOKEN must be configured/);
+    // Using the bot token where the app-level token belongs is the likely mistake; the value is not echoed.
+    await assert.rejects(createFixture(t, { env: { SLACK_APP_TOKEN: "xoxb-looks-like-a-bot-token" } }), (error) => {
+        assert.match(error.message, /app-level token \(it starts with xapp-\)/);
+        assert.ok(!error.message.includes("looks-like-a-bot-token"));
+        return true;
+    });
+});
+
 test("PUBLIC_URL is used for the Google redirect and no ngrok tunnel is started", async (t) => {
     const fixture = await createFixture(t, { env: { PUBLIC_URL: " https://slack-sheets.sipb.cloud/ " } });
     assert.equal(fixture.forwarded, false);
+    assert.equal(fixture.connected, true);
     await fixture.send();
     await fixture.waitForMessages(2);
     assert.equal(fixture.state.redirectUri, "https://slack-sheets.sipb.cloud/oauth2callback");
@@ -419,19 +487,28 @@ test("PUBLIC_URL must be an https origin, or a local http one", async (t) => {
     assert.equal(fixture.state.redirectUri, "http://localhost:3000/oauth2callback");
 });
 
-test("without PUBLIC_URL, a failed ngrok tunnel stops the app instead of leaving it half-working", async (t) => {
+test("the public URL is ready before the app connects to Slack, so no command can arrive without it", async (t) => {
+    const fixture = await createFixture(t);
+    assert.deepEqual(fixture.events, ["http-listening", "tunnel", "slack-connected"]);
+    await fixture.send();
+    await fixture.waitForMessages(2);
+    assert.equal(fixture.state.redirectUri, fixture.tunnel.url + "/oauth2callback");
+});
+
+test("without PUBLIC_URL, a failed ngrok tunnel stops the app before it connects to Slack", async (t) => {
     const fixture = await createFixture(t, { tunnelFails: true });
     assert.equal(fixture.forwarded, true);
+    assert.equal(fixture.connected, false);
     assert.equal(fixture.context.process.exitCode, 1);
-    assert.match(fixture.errors.at(-1), /Failed to start ngrok tunnel: tunnel unavailable\. Set PUBLIC_URL/);
-    await assert.rejects(fetch(`${fixture.baseUrl}/oauth2callback`));
+    assert.match(fixture.errors.at(-1), /Failed to start ngrok tunnel \(set PUBLIC_URL, or NGROK_AUTHTOKEN for local development\): tunnel unavailable/);
+    await assert.rejects(fetch(`${fixture.baseUrl()}/oauth2callback`));
 });
 
 test("an existing sheet produces an ephemeral warning without creating another", async (t) => {
     const fixture = await createFixture(t);
     await fixture.storeToken("U_TEST", "test-refresh");
     fixture.state.files = [{ id: "existing" }];
-    assert.equal((await fixture.send()).status, 200);
+    await fixture.send();
     await fixture.waitForMessages(2);
     assert.equal(fixture.state.created, 0);
     assert.match(fixture.messages[1].text, /already exists/);
@@ -445,7 +522,7 @@ test("invalid Google grants request reauthorization without deleting other users
     fixture.state.refreshError = Object.assign(new Error("invalid_grant"), {
         response: { data: { error: "invalid_grant" } },
     });
-    assert.equal((await fixture.send()).status, 200);
+    await fixture.send();
     await fixture.waitForMessages(2);
     assert.match(fixture.messages[1].text, /authorize again/);
     const users = await fixture.sql("SELECT slack_user_id FROM user_tokens");
@@ -454,12 +531,22 @@ test("invalid Google grants request reauthorization without deleting other users
     assert.equal(fixture.state.created, 0);
 });
 
-test("invalid bot tokens fail startup before opening the server or tunnel", async (t) => {
+test("invalid bot tokens fail startup before opening the server, tunnel, or Slack connection", async (t) => {
     const fixture = await createFixture(t, { validBotToken: false });
-    assert.equal(fixture.baseUrl, undefined);
+    assert.equal(fixture.baseUrl(), undefined);
     assert.equal(fixture.forwarded, false);
+    assert.equal(fixture.connected, false);
     assert.equal(fixture.context.process.exitCode, 1);
     assert.match(fixture.errors[0], /Failed to start Slack app/);
+});
+
+test("an invalid app-level token fails startup and cleans up the server and tunnel", async (t) => {
+    const fixture = await createFixture(t, { validAppToken: false });
+    assert.equal(fixture.connected, false);
+    assert.equal(fixture.context.process.exitCode, 1);
+    assert.match(fixture.errors.at(-1), /Failed to start Slack app: .*invalid_auth/);
+    assert.equal(fixture.tunnel.closed, true);
+    await assert.rejects(fetch(`${fixture.baseUrl()}/oauth2callback`));
 });
 
 test("Google client exchanges and refreshes tokens and sends Drive requests", async (t) => {

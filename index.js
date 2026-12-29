@@ -1,4 +1,5 @@
-import { App, ExpressReceiver } from "@slack/bolt";
+import { App } from "@slack/bolt";
+import { createServer } from "node:http";
 import { DuckDBInstance } from "@duckdb/node-api";
 import { forward } from "@ngrok/express";
 import { google } from "googleapis";
@@ -15,8 +16,9 @@ import {
 
 dotenv.config();
 
-// The public origin Slack and Google use to reach this app. When unset, a local
-// ngrok tunnel is started instead and its URL is used.
+// The public origin Google redirects the browser to after authorization. When unset, a local
+// ngrok tunnel is started instead and its URL is used. Slack commands don't need it: they
+// arrive over the outbound Socket Mode connection.
 function parsePublicUrl(value) {
     if (!value) return undefined;
     let url;
@@ -39,28 +41,36 @@ const SHARED_FOLDER_ID = process.env.GOOGLE_FOLDER_ID;
 const TRACKING_SPREADSHEET_ID = process.env.TRACKING_SPREADSHEET_ID;
 const TRACKING_SHEET_TAB = process.env.TRACKING_SHEET_TAB || "Sheet1";
 const SLACK_BOT_TOKEN = process.env.SLACK_BOT_TOKEN;
-const SLACK_SIGNING_SECRET = process.env.SLACK_SIGNING_SECRET;
+const SLACK_APP_TOKEN = process.env.SLACK_APP_TOKEN;
 const MAX_SHEET_NAME_LENGTH = 100;
 const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
 const MAX_OAUTH_STATE_LENGTH = 128;
 
-if (!SLACK_BOT_TOKEN || !SLACK_SIGNING_SECRET) {
-    throw new Error("SLACK_BOT_TOKEN and SLACK_SIGNING_SECRET must be configured");
+if (!SLACK_BOT_TOKEN || !SLACK_APP_TOKEN) {
+    throw new Error("SLACK_BOT_TOKEN and SLACK_APP_TOKEN must be configured");
+}
+if (!SLACK_APP_TOKEN.startsWith("xapp-")) {
+    throw new Error("SLACK_APP_TOKEN must be an app-level token (it starts with xapp-), not the bot token");
 }
 const tokenKey = loadEncryptionKey(process.env.TOKEN_ENCRYPTION_KEY);
 
-const receiver = new ExpressReceiver({
-    signingSecret: SLACK_SIGNING_SECRET,
-    endpoints: "/new-sheet",
-});
+// Slack delivers commands over an outbound WebSocket authenticated by the app-level token, so
+// there is no public command endpoint to forge and no request signature to verify.
 const app = new App({
     token: SLACK_BOT_TOKEN,
-    receiver,
+    appToken: SLACK_APP_TOKEN,
+    socketMode: true,
     deferInitialization: true,
 });
 
 app.error(async (error) => {
     console.error("Slack command failed:", error.message);
+});
+
+// Log which command arrived (never its text, which users type freely).
+app.use(async ({ body, next }) => {
+    if (body?.command) console.log(JSON.stringify({ slackCommand: body.command }));
+    await next();
 });
 
 // Initialize DuckDB
@@ -297,38 +307,39 @@ app.command("/new-sheet", async ({ command, ack, respond }) => {
     }
 });
 
-// OAuth2 callback: Google redirects here with the one-time state created in requestAuthorization
-receiver.router.get("/oauth2callback", async (req, res) => {
-    const { code, state, error } = req.query;
-    if (typeof state !== "string" || !state || state.length > MAX_OAUTH_STATE_LENGTH) {
-        return res.status(400).send("Missing or invalid state");
+// OAuth2 callback: Google redirects the user's browser here with the one-time state created in
+// requestAuthorization. Returns the [status, text] to send back.
+async function handleOAuthCallback(params) {
+    const state = params.get("state");
+    if (!state || state.length > MAX_OAUTH_STATE_LENGTH) {
+        return [400, "Missing or invalid state"];
     }
 
     try {
         const pending = await consumeOAuthState(state);
         if (!pending) {
-            return res.status(400).send("This authorization link is invalid or has expired. Run /new-sheet again.");
+            return [400, "This authorization link is invalid or has expired. Run /new-sheet again."];
         }
-        if (error || typeof code !== "string" || !code) {
-            return res.status(400).send("Google authorization was not granted. Run /new-sheet to try again.");
+        const code = params.get("code");
+        if (params.get("error") || !code) {
+            return [400, "Google authorization was not granted. Run /new-sheet to try again."];
         }
 
         const { tokens } = await getOAuthClient().getToken({ code, codeVerifier: pending.code_verifier });
         if (!tokens.refresh_token) {
-            return res.status(400).send("Google did not return offline access. Run /new-sheet to try again.");
+            return [400, "Google did not return offline access. Run /new-sheet to try again."];
         }
         await saveTokens(pending.slack_user_id, tokens.refresh_token);
-        res.send("✅ Authorization successful! You can now use /new-sheet in Slack.");
+        return [200, "✅ Authorization successful! You can now use /new-sheet in Slack."];
     } catch (err) {
         console.error("Failed to get Google tokens:", err.message);
-        res.status(500).send("Failed to get tokens");
+        return [500, "Failed to get tokens"];
     }
-});
+}
 
 
-// One line per request, so it is visible whether Slack's requests arrive and what status they get
-// (Bolt itself only logs failures it detects, and Express answers unknown paths silently).
-// Query strings, header values, and bodies are never logged: they can hold OAuth codes and signatures.
+// One line per HTTP request, so it is visible whether Google's redirects arrive and what status
+// they get. Query strings, headers, and bodies are never logged: they can hold OAuth codes.
 function logRequest(req, res) {
     const started = Date.now();
     res.on("finish", () => {
@@ -336,34 +347,87 @@ function logRequest(req, res) {
             request: `${req.method} ${req.url.split("?")[0].slice(0, 200)}`,
             status: res.statusCode,
             ms: Date.now() - started,
-            slackHeaders: Boolean(req.headers["x-slack-signature"] && req.headers["x-slack-request-timestamp"]),
-            userAgent: String(req.headers["user-agent"] ?? "").slice(0, 100),
         }));
     });
 }
 
+function respondText(res, status, text) {
+    res.writeHead(status, {
+        "Content-Type": "text/plain; charset=utf-8",
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+    });
+    res.end(text);
+}
+
+// This server exists only for the Google OAuth redirect. It has no Slack endpoint: Slack
+// commands arrive over the Socket Mode connection instead.
+const httpServer = createServer(async (req, res) => {
+    logRequest(req, res);
+    let url;
+    try {
+        url = new URL(req.url, "http://localhost");
+    } catch {
+        return respondText(res, 400, "Bad request");
+    }
+    if (req.method === "GET" && url.pathname === "/oauth2callback") {
+        const [status, text] = await handleOAuthCallback(url.searchParams);
+        return respondText(res, status, text);
+    }
+    respondText(res, 404, "Not found");
+});
+
+function listen() {
+    return new Promise((resolve, reject) => {
+        httpServer.once("error", reject);
+        httpServer.listen(Number(PORT), () => {
+            httpServer.off("error", reject);
+            resolve();
+        });
+    });
+}
+
+let tunnel;
+
+// Safe to call at any point during startup: closes whatever has been opened so far, so the
+// process can exit instead of hanging on a half-started app.
+async function shutdown() {
+    await app.stop().catch((err) => console.error("Failed to stop Slack connection:", err.message));
+    await tunnel?.close().catch(() => {});
+    if (httpServer.listening) {
+        await new Promise((resolve) => httpServer.close(resolve));
+    }
+}
+
+async function fail(message, err) {
+    console.error(`${message}: ${err.message}`);
+    process.exitCode = 1;
+    await shutdown();
+}
+
 async function start() {
     try {
-        await app.init();
-        const server = await app.start(Number(PORT));
-        server.prependListener("request", logRequest);
+        await app.init(); // verifies the bot token
+        await listen();
     } catch (err) {
-        console.error("Failed to start Slack app:", err.message);
-        process.exitCode = 1;
-        return;
+        return fail("Failed to start Slack app", err);
     }
+    // The public URL must be known before Slack can deliver a command that needs a Google link.
     if (!baseUrl) {
         try {
-            baseUrl = (await forward(Number(PORT))).url;
+            tunnel = await forward(Number(PORT));
+            baseUrl = tunnel.url;
         } catch (err) {
-            console.error(`Failed to start ngrok tunnel: ${err.message}. Set PUBLIC_URL, or NGROK_AUTHTOKEN for local development.`);
-            process.exitCode = 1;
-            await app.stop();
-            return;
+            return fail("Failed to start ngrok tunnel (set PUBLIC_URL, or NGROK_AUTHTOKEN for local development)", err);
         }
     }
+    try {
+        await app.start(); // opens the Socket Mode connection; rejects if the app token is invalid
+    } catch (err) {
+        return fail("Failed to start Slack app", err);
+    }
+    console.log("Connected to Slack with Socket Mode; no Slack Request URL is needed.");
     console.log(`Available at: ${baseUrl}`);
-    console.log(`Slack Request URL: ${baseUrl}/new-sheet`);
     console.log(`Google OAuth redirect URI: ${baseUrl}/oauth2callback`);
 }
 
