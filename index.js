@@ -127,8 +127,10 @@ async function getTokens(slackUserId) {
 }
 
 // A user has at most one pending authorization, so the table can't grow unbounded.
+const oauthStateWrites = new Map();
 async function storeOAuthState(stateHash, slackUserId, codeVerifier) {
-    await withConnection(async (connection) => {
+    const previous = oauthStateWrites.get(slackUserId) ?? Promise.resolve();
+    const write = previous.catch(() => {}).then(() => withConnection(async (connection) => {
         await connection.run(
             "DELETE FROM oauth_states WHERE expires_at <= ? OR slack_user_id = ?",
             [Date.now(), slackUserId]
@@ -137,7 +139,15 @@ async function storeOAuthState(stateHash, slackUserId, codeVerifier) {
             "INSERT INTO oauth_states (state_hash, slack_user_id, code_verifier, expires_at) VALUES (?, ?, ?, ?)",
             [stateHash, slackUserId, codeVerifier, Date.now() + OAUTH_STATE_TTL_MS]
         );
-    });
+    }));
+    oauthStateWrites.set(slackUserId, write);
+    try {
+        await write;
+    } finally {
+        if (oauthStateWrites.get(slackUserId) === write) {
+            oauthStateWrites.delete(slackUserId);
+        }
+    }
 }
 
 // Deleting and reading in one statement makes each state usable exactly once.
