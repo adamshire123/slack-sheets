@@ -53,15 +53,17 @@ if (!SLACK_APP_TOKEN.startsWith("xapp-")) {
     throw new Error("SLACK_APP_TOKEN must be an app-level token (it starts with xapp-), not the bot token");
 }
 const tokenKey = loadEncryptionKey(process.env.TOKEN_ENCRYPTION_KEY);
+// The key is accepted as raw JSON or base64-encoded JSON, which avoids quoting problems in hosting configs.
 function parseServiceAccountKey(value) {
     let key;
     try {
-        key = JSON.parse(value);
+        const text = value.trim();
+        key = JSON.parse(text.startsWith("{") ? text : Buffer.from(text, "base64").toString("utf8"));
     } catch {
         key = undefined;
     }
     if (!key?.client_email || !key.private_key) {
-        throw new Error("GOOGLE_SERVICE_ACCOUNT_KEY must be the service account's JSON key");
+        throw new Error("GOOGLE_SERVICE_ACCOUNT_KEY must be the service account's JSON key, raw or base64-encoded");
     }
     return key;
 }

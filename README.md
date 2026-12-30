@@ -29,7 +29,8 @@ Use Node.js 22 or later. Run `npm install`, then configure these values in `.env
   (when `PUBLIC_URL` is unset).
 - `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`: Google OAuth web client credentials.
 - `GOOGLE_FOLDER_ID`: destination Drive folder ID.
-- `GOOGLE_SERVICE_ACCOUNT_KEY`: the service account's JSON key, as a single-line JSON string.
+- `GOOGLE_SERVICE_ACCOUNT_KEY`: the service account's JSON key, either as raw JSON or
+  base64-encoded (`base64 -w0 key.json`), which avoids quoting and escaping problems.
 - `PORT`: optional local port, defaulting to `3000`.
 
 Enable the Google Drive API and configure the Google OAuth consent screen for

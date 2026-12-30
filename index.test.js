@@ -166,7 +166,7 @@ async function createFixture(t, { validBotToken = true, validAppToken = true, en
         dotenv: { default: { config() {} } },
     };
     const context = vm.createContext({
-        URL,
+        URL, Buffer,
         process: {
             env: {
                 PORT: "0", SLACK_BOT_TOKEN: "xoxb-test-bot-token", SLACK_APP_TOKEN: "xapp-test-app-token",
@@ -250,6 +250,15 @@ test("startup fails without a valid service account key", async (t) => {
     for (const GOOGLE_SERVICE_ACCOUNT_KEY of [undefined, "not json", "{}"]) {
         await assert.rejects(createFixture(t, { env: { GOOGLE_SERVICE_ACCOUNT_KEY } }), /GOOGLE_SERVICE_ACCOUNT_KEY must be/);
     }
+});
+
+test("the service account key can be base64-encoded", async (t) => {
+    const key = JSON.stringify({ client_email: "encoded@test.iam", private_key: "test-key" });
+    const fixture = await createFixture(t, { env: { GOOGLE_SERVICE_ACCOUNT_KEY: Buffer.from(key).toString("base64") } });
+    await fixture.storeToken("U_TEST", "test-refresh");
+    await fixture.send();
+    await fixture.waitForMessages(2);
+    assert.equal(fixture.state.listAuth.options.credentials.client_email, "encoded@test.iam");
 });
 
 test("the HTTP server has no command endpoint, so commands can't be forged over HTTP", async (t) => {
