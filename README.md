@@ -29,12 +29,23 @@ Use Node.js 22 or later. Run `npm install`, then configure these values in `.env
   (when `PUBLIC_URL` is unset).
 - `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`: Google OAuth web client credentials.
 - `GOOGLE_FOLDER_ID`: destination Drive folder ID.
+- `GOOGLE_SERVICE_ACCOUNT_KEY`: the service account's JSON key, as a single-line JSON string.
 - `PORT`: optional local port, defaulting to `3000`.
 
 Enable the Google Drive API and configure the Google OAuth consent screen for
-the `https://www.googleapis.com/auth/drive.file` scope. This scope only grants
-access to eligible app-created or explicitly authorized files, not arbitrary
-existing Drive content; the destination folder must be accessible to the app.
+the `https://www.googleapis.com/auth/drive.file` scope. Under this scope, users
+can only see files they created, so they can't detect sheets made by others.
+The app therefore checks for duplicate names as a service account:
+
+1. Create a service account in the same Google Cloud project and download a JSON key.
+2. Share the destination folder with the service account's email as **Viewer**
+   (or add it as a member of the Shared Drive). New sheets in the folder
+   inherit that access.
+3. Set the key's contents as `GOOGLE_SERVICE_ACCOUNT_KEY`. The app requests the
+   `drive.metadata.readonly` scope for the service account; no consent screen
+   or verification is involved. Treat the key as a secret.
+
+The destination folder must also be writable by every user who runs the command.
 
 In the Slack app's settings:
 
@@ -82,7 +93,8 @@ microVM roughly like this (secret values elided):
             "TOKEN_ENCRYPTION_KEY": "...",
             "GOOGLE_CLIENT_ID": "...",
             "GOOGLE_CLIENT_SECRET": "...",
-            "GOOGLE_FOLDER_ID": "..."
+            "GOOGLE_FOLDER_ID": "...",
+            "GOOGLE_SERVICE_ACCOUNT_KEY": "..."
         },
         "network": "",
         "expose": ["NAME"],

@@ -53,6 +53,19 @@ if (!SLACK_APP_TOKEN.startsWith("xapp-")) {
     throw new Error("SLACK_APP_TOKEN must be an app-level token (it starts with xapp-), not the bot token");
 }
 const tokenKey = loadEncryptionKey(process.env.TOKEN_ENCRYPTION_KEY);
+function parseServiceAccountKey(value) {
+    let key;
+    try {
+        key = JSON.parse(value);
+    } catch {
+        key = undefined;
+    }
+    if (!key?.client_email || !key.private_key) {
+        throw new Error("GOOGLE_SERVICE_ACCOUNT_KEY must be the service account's JSON key");
+    }
+    return key;
+}
+const serviceAccountCredentials = parseServiceAccountKey(process.env.GOOGLE_SERVICE_ACCOUNT_KEY);
 
 // Slack delivers commands over an outbound WebSocket authenticated by the app-level token, so
 // there is no public command endpoint to forge and no request signature to verify.
@@ -181,7 +194,20 @@ function getOAuthClient() {
     });
 }
 
+// Users only grant drive.file, which lets the app create sheets but only lists files that the same
+// user created, so it can't see other users' sheets. The duplicate-name check therefore runs as a
+// service account that has the shared folder shared with it; sheets created inside the folder
+// inherit that access.
 const SCOPES = ["https://www.googleapis.com/auth/drive.file"];
+const duplicateCheckAuth = new google.auth.GoogleAuth({
+    credentials: serviceAccountCredentials,
+    scopes: ["https://www.googleapis.com/auth/drive.metadata.readonly"],
+});
+const checkDrive = google.drive({ version: "v3", auth: duplicateCheckAuth });
+
+// Names currently being created. Drive doesn't enforce unique names, so two simultaneous requests
+// could both pass the existence check; this closes that gap within this process.
+const sheetNamesInProgress = new Set();
 
 async function requestAuthorization(slackUserId, respond, message) {
     const oauth2Client = getOAuthClient();
@@ -267,30 +293,47 @@ app.command("/new-sheet", async ({ command, ack, respond }) => {
         const drive = google.drive({ version: "v3", auth: oauth2Client });
 
 
-        // Check for existing sheet
-        const existingFiles = await drive.files.list({
-            q: `'${SHARED_FOLDER_ID}' in parents and name='${escapeDriveQueryValue(sheetName)}' and mimeType='application/vnd.google-apps.spreadsheet'`,
-            fields: "files(id, name)",
-        });
-
-        if (existingFiles.data.files.length > 0) {
-            const msg = {
+        const nameKey = sheetName.normalize("NFC").toLowerCase();
+        if (sheetNamesInProgress.has(nameKey)) {
+            await respond({
                 response_type: "ephemeral",
                 text: `⚠️ A sheet named *${displayName}* already exists.`,
-            };
-            await respond(msg);
+            });
             return;
         }
+        sheetNamesInProgress.add(nameKey);
+        let file;
+        try {
+            // Check for existing sheet
+            const existingFiles = await checkDrive.files.list({
+                q: `'${SHARED_FOLDER_ID}' in parents and name='${escapeDriveQueryValue(sheetName)}' and mimeType='application/vnd.google-apps.spreadsheet' and trashed=false`,
+                fields: "files(id, name)",
+                supportsAllDrives: true,
+                includeItemsFromAllDrives: true,
+            });
 
-        // Create new sheet in shared folder
-        const file = await drive.files.create({
-            resource: {
-                name: sheetName,
-                mimeType: "application/vnd.google-apps.spreadsheet",
-                parents: [SHARED_FOLDER_ID],
-            },
-            fields: "id, name, webViewLink",
-        });
+            if (existingFiles.data.files.length > 0) {
+                const msg = {
+                    response_type: "ephemeral",
+                    text: `⚠️ A sheet named *${displayName}* already exists.`,
+                };
+                await respond(msg);
+                return;
+            }
+
+            // Create new sheet in shared folder
+            file = await drive.files.create({
+                resource: {
+                    name: sheetName,
+                    mimeType: "application/vnd.google-apps.spreadsheet",
+                    parents: [SHARED_FOLDER_ID],
+                },
+                fields: "id, name, webViewLink",
+                supportsAllDrives: true,
+            });
+        } finally {
+            sheetNamesInProgress.delete(nameKey);
+        }
 
         const msg = {
             response_type: "in_channel",

@@ -26,7 +26,7 @@ async function createFixture(t, { validBotToken = true, validAppToken = true, en
     const key = security.loadEncryptionKey(encodedKey);
     const state = {
         refreshError: undefined, files: [], created: 0, authOptions: undefined, credentials: undefined,
-        tokenRequest: undefined, tokens: undefined, listQuery: undefined, createdName: undefined, createError: undefined,
+        tokenRequest: undefined, tokens: undefined, listQuery: undefined, createdName: undefined, createError: undefined, listError: undefined, listGate: undefined,
     };
     let app;
     let db;
@@ -107,6 +107,9 @@ async function createFixture(t, { validBotToken = true, validAppToken = true, en
             return { tokens: state.tokens ?? { access_token: "test-access", refresh_token: "test-refresh", expiry_date: 100 } };
         }
     }
+    class GoogleAuth {
+        constructor(options) { this.options = options; }
+    }
     const exports = {
         "./security.js": security,
         "@slack/bolt": { App: TestApp },
@@ -132,11 +135,14 @@ async function createFixture(t, { validBotToken = true, validAppToken = true, en
         },
         googleapis: {
             google: {
-                auth: { OAuth2 },
-                drive: () => ({
+                auth: { OAuth2, GoogleAuth },
+                drive: ({ auth }) => ({
                     files: {
                         list: async ({ q }) => {
                             state.listQuery = q;
+                            state.listAuth = auth;
+                            if (state.listError) throw state.listError;
+                            if (state.listGate) await state.listGate;
                             return { data: { files: state.files } };
                         },
                         create: async ({ resource }) => {
@@ -164,7 +170,9 @@ async function createFixture(t, { validBotToken = true, validAppToken = true, en
         process: {
             env: {
                 PORT: "0", SLACK_BOT_TOKEN: "xoxb-test-bot-token", SLACK_APP_TOKEN: "xapp-test-app-token",
-                TOKEN_ENCRYPTION_KEY: encodedKey, ...env,
+                TOKEN_ENCRYPTION_KEY: encodedKey,
+                GOOGLE_SERVICE_ACCOUNT_KEY: JSON.stringify({ client_email: "checker@test.iam", private_key: "test-key" }),
+                ...env,
             },
         },
         console: {
@@ -237,6 +245,12 @@ async function createFixture(t, { validBotToken = true, validAppToken = true, en
         get connected() { return Boolean(socket); },
     };
 }
+
+test("startup fails without a valid service account key", async (t) => {
+    for (const GOOGLE_SERVICE_ACCOUNT_KEY of [undefined, "not json", "{}"]) {
+        await assert.rejects(createFixture(t, { env: { GOOGLE_SERVICE_ACCOUNT_KEY } }), /GOOGLE_SERVICE_ACCOUNT_KEY must be/);
+    }
+});
 
 test("the HTTP server has no command endpoint, so commands can't be forged over HTTP", async (t) => {
     const fixture = await createFixture(t);
@@ -513,6 +527,33 @@ test("an existing sheet produces an ephemeral warning without creating another",
     assert.equal(fixture.state.created, 0);
     assert.match(fixture.messages[1].text, /already exists/);
     assert.equal(fixture.messages[1].response_type, "ephemeral");
+});
+
+test("duplicates are checked as the service account, ignoring trashed sheets", async (t) => {
+    const fixture = await createFixture(t);
+    await fixture.storeToken("U_TEST", "test-refresh");
+    await fixture.send();
+    await fixture.waitForMessages(2);
+    assert.match(fixture.state.listQuery, / and trashed=false$/);
+    assert.equal(fixture.state.listAuth.options.credentials.client_email, "checker@test.iam");
+    assert.deepEqual([...fixture.state.listAuth.options.scopes], ["https://www.googleapis.com/auth/drive.metadata.readonly"]);
+    assert.equal(fixture.state.created, 1);
+});
+
+test("a simultaneous request for the same name doesn't create a second sheet", async (t) => {
+    const fixture = await createFixture(t);
+    await fixture.storeToken("U_TEST", "test-refresh");
+    await fixture.storeToken("U_OTHER", "other-refresh");
+    let release;
+    fixture.state.listGate = new Promise((resolve) => { release = resolve; });
+    await fixture.send({ text: "Same Name" });
+    await fixture.waitForMessages(1);
+    await fixture.send({ text: "same name", userId: "U_OTHER" });
+    await fixture.waitForMessages(3);
+    assert.match(fixture.messages[2].text, /already exists/);
+    release();
+    await fixture.waitForMessages(4);
+    assert.equal(fixture.state.created, 1);
 });
 
 test("invalid Google grants request reauthorization without deleting other users", async (t) => {
