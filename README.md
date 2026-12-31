@@ -1,6 +1,9 @@
 # Slack Sheets
 
-Create a Google Sheet in a configured Drive folder using `/new-sheet Sheet Name`.
+Create a Google Sheet in a configured Drive folder. Run `/new-sheet` to open a form,
+paste a puzzle URL such as `https://puzzles.mit.edu/2026/hunt/puzzles/lights_down_mode/`,
+and the sheet is named after the last path segment (`lights_down_mode`). `/new-sheet Sheet Name`
+still creates a sheet with exactly that name.
 The app receives Slack commands over Socket Mode, an outbound WebSocket connection
 that it opens to Slack, so Slack never needs to reach it over HTTP. Bolt for JavaScript
 handles the connection, command acknowledgements, and replies. Google authorization is
@@ -31,6 +34,9 @@ Use Node.js 22 or later. Run `npm install`, then configure these values in `.env
 - `GOOGLE_FOLDER_ID`: destination Drive folder ID.
 - `GOOGLE_SERVICE_ACCOUNT_KEY`: the service account's JSON key, either as raw JSON or
   base64-encoded (`base64 -w0 key.json`), which avoids quoting and escaping problems.
+- `ADD_URL_TO_SHEET`: optional. Set to `true` to write the pasted puzzle URL into cell A1
+  of the new sheet. This uses the Google Sheets API, so enable it in the Google Cloud
+  project. Sheets created with `/new-sheet Sheet Name` have no URL to add.
 - `PORT`: optional local port, defaulting to `3000`.
 
 Enable the Google Drive API and configure the Google OAuth consent screen for
@@ -55,8 +61,10 @@ In the Slack app's settings:
    `connections:write` scope and use it as `SLACK_APP_TOKEN`.
 3. Under **Slash Commands**, define `/new-sheet`. With Socket Mode on, no Request URL
    is needed, and any existing one is ignored.
-4. Keep the `commands` scope and install the app in your workspace. Replies use
-   `response_url`, so this flow does not need `chat:write`.
+4. Under **Interactivity & Shortcuts**, turn on **Interactivity** so the form can be
+   submitted. With Socket Mode on, no Request URL is needed.
+5. Keep the `commands` scope and install the app in your workspace. Replies use
+   `response_url` (the form carries it along), so this flow does not need `chat:write`.
 
 Run `npm start`. When Slack's connection is up it prints
 `Connected to Slack with Socket Mode`, plus the **Google OAuth redirect URI**. Register

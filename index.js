@@ -45,6 +45,10 @@ const SLACK_APP_TOKEN = process.env.SLACK_APP_TOKEN;
 const MAX_SHEET_NAME_LENGTH = 100;
 const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
 const MAX_OAUTH_STATE_LENGTH = 128;
+const ADD_URL_TO_SHEET = /^(1|true|yes)$/i.test(process.env.ADD_URL_TO_SHEET ?? "");
+const NEW_SHEET_MODAL = "new_sheet_modal";
+const PUZZLE_URL_BLOCK = "puzzle_url";
+const PUZZLE_URL_ACTION = "url";
 
 if (!SLACK_BOT_TOKEN || !SLACK_APP_TOKEN) {
     throw new Error("SLACK_BOT_TOKEN and SLACK_APP_TOKEN must be configured");
@@ -230,35 +234,54 @@ async function requestAuthorization(slackUserId, respond, message) {
     });
 }
 
-// Slash command handler
-app.command("/new-sheet", async ({ command, ack, respond }) => {
-    const { user_id, text, response_url } = command;
-
-    // Immediate response to avoid dispatch_failed
-    await ack();
-
-    if (!user_id || !response_url) {
-        console.error("Missing user_id or response_url in Slack command");
-        return;
+// A sheet is named after the last path segment of the puzzle URL, e.g.
+// https://puzzles.mit.edu/2026/hunt/puzzles/lights_down_mode/ becomes lights_down_mode.
+function parsePuzzleUrl(value) {
+    let url;
+    try {
+        url = new URL(value.trim());
+    } catch {
+        return { error: "Enter a valid puzzle URL, such as https://puzzles.mit.edu/2026/hunt/puzzles/lights_down_mode/" };
     }
-
-    // Require a sheet name
-    const sheetName = text?.trim();
-    if (!sheetName) {
-        const msg = {
-            response_type: "ephemeral",
-            text: ":warning: You must provide a sheet name. Usage: `/new-sheet Sheet Name`",
-        };
-        await respond(msg);
-        return;
+    if (url.protocol !== "https:" && url.protocol !== "http:") {
+        return { error: "The URL must start with http:// or https://" };
     }
+    const segment = url.pathname.split("/").filter(Boolean).at(-1);
+    if (!segment) {
+        return { error: "The URL has no puzzle name in its path." };
+    }
+    let name;
+    try {
+        name = decodeURIComponent(segment).trim();
+    } catch {
+        name = segment;
+    }
+    const nameError = validateSheetName(name);
+    return nameError ? { error: nameError } : { sheetName: name, puzzleUrl: value.trim() };
+}
+
+function validateSheetName(sheetName) {
+    if (!sheetName) return "You must provide a sheet name.";
     if (sheetName.length > MAX_SHEET_NAME_LENGTH || /[\u0000-\u001f\u007f]/.test(sheetName)) {
-        await respond({
-            response_type: "ephemeral",
-            text: `:warning: Sheet names can be at most ${MAX_SHEET_NAME_LENGTH} characters and can't contain control characters.`,
-        });
-        return;
+        return `Sheet names can be at most ${MAX_SHEET_NAME_LENGTH} characters and can't contain control characters.`;
     }
+    return null;
+}
+
+// Modal submissions have no respond(), so replies go to the slash command's response_url, which
+// the modal carries in its private_metadata.
+function respondToUrl(responseUrl) {
+    return async (message) => {
+        const response = await fetch(responseUrl, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(message),
+        });
+        if (!response.ok) throw new Error(`Slack response_url returned ${response.status}`);
+    };
+}
+
+async function createSheet({ userId, sheetName, puzzleUrl, respond }) {
     const displayName = escapeSlackText(sheetName);
 
     // Send a message in the channel that the request is being processed
@@ -268,11 +291,11 @@ app.command("/new-sheet", async ({ command, ack, respond }) => {
     };
     try {
         await respond(startMsg);
-        let tokens = await getTokens(user_id);
+        let tokens = await getTokens(userId);
 
         // If user hasn't authorized, send OAuth link
         if (!tokens) {
-            await requestAuthorization(user_id, respond, "Please authorize access to your Google Drive:");
+            await requestAuthorization(userId, respond, "Please authorize access to your Google Drive:");
             return;
         }
 
@@ -286,14 +309,13 @@ app.command("/new-sheet", async ({ command, ack, respond }) => {
         } catch (err) {
             if (err.response?.data?.error !== "invalid_grant") throw err;
             console.warn("Google authorization is no longer valid; requesting authorization again.");
-            await deleteTokens(user_id);
-            await requestAuthorization(user_id, respond,
+            await deleteTokens(userId);
+            await requestAuthorization(userId, respond,
                 "Your Google authorization expired or was revoked. Please authorize again, then rerun /new-sheet:");
             return;
         }
 
         const drive = google.drive({ version: "v3", auth: oauth2Client });
-
 
         const nameKey = sheetName.normalize("NFC").toLowerCase();
         if (sheetNamesInProgress.has(nameKey)) {
@@ -337,11 +359,21 @@ app.command("/new-sheet", async ({ command, ack, respond }) => {
             sheetNamesInProgress.delete(nameKey);
         }
 
-        const msg = {
-            response_type: "in_channel",
-            text: `:page_facing_up: New sheet created *${displayName}*: ${file.data.webViewLink}`,
-        };
-        await respond(msg);
+        let text = `:page_facing_up: New sheet created *${displayName}*: ${file.data.webViewLink}`;
+        if (ADD_URL_TO_SHEET && puzzleUrl) {
+            try {
+                await google.sheets({ version: "v4", auth: oauth2Client }).spreadsheets.values.update({
+                    spreadsheetId: file.data.id,
+                    range: "A1",
+                    valueInputOption: "USER_ENTERED",
+                    requestBody: { values: [[puzzleUrl]] },
+                });
+            } catch (err) {
+                console.error("Error adding the puzzle URL to the sheet:", err.message);
+                text += "\n:warning: The sheet was created, but the puzzle URL couldn't be added to its first row.";
+            }
+        }
+        await respond({ response_type: "in_channel", text });
     } catch (err) {
         console.error("Error creating sheet:", err.message);
         const errMsg = {
@@ -350,6 +382,84 @@ app.command("/new-sheet", async ({ command, ack, respond }) => {
         };
         await respond(errMsg);
     }
+}
+
+// Slash command handler: `/new-sheet` opens a modal for the puzzle URL, and `/new-sheet Name`
+// still creates a sheet with that exact name.
+app.command("/new-sheet", async ({ command, ack, respond, client }) => {
+    const { user_id, text, response_url, trigger_id } = command;
+
+    // Immediate response to avoid dispatch_failed
+    await ack();
+
+    if (!user_id || !response_url) {
+        console.error("Missing user_id or response_url in Slack command");
+        return;
+    }
+
+    const sheetName = text?.trim();
+    if (!sheetName) {
+        try {
+            await client.views.open({
+                trigger_id,
+                view: {
+                    type: "modal",
+                    callback_id: NEW_SHEET_MODAL,
+                    private_metadata: JSON.stringify({ responseUrl: response_url }),
+                    title: { type: "plain_text", text: "New puzzle sheet" },
+                    submit: { type: "plain_text", text: "Create sheet" },
+                    close: { type: "plain_text", text: "Cancel" },
+                    blocks: [{
+                        type: "input",
+                        block_id: PUZZLE_URL_BLOCK,
+                        label: { type: "plain_text", text: "Puzzle URL" },
+                        element: {
+                            type: "plain_text_input",
+                            action_id: PUZZLE_URL_ACTION,
+                            placeholder: { type: "plain_text", text: "https://puzzles.mit.edu/2026/hunt/puzzles/lights_down_mode/" },
+                        },
+                    }],
+                },
+            });
+        } catch (err) {
+            console.error("Error opening the new sheet form:", err.message);
+            await respond({
+                response_type: "ephemeral",
+                text: "Couldn't open the form. Try again, or use `/new-sheet Sheet Name`.",
+            });
+        }
+        return;
+    }
+    const nameError = validateSheetName(sheetName);
+    if (nameError) {
+        await respond({ response_type: "ephemeral", text: `:warning: ${nameError}` });
+        return;
+    }
+    await createSheet({ userId: user_id, sheetName, respond });
+});
+
+app.view(NEW_SHEET_MODAL, async ({ ack, view, body }) => {
+    const parsed = parsePuzzleUrl(view.state.values[PUZZLE_URL_BLOCK]?.[PUZZLE_URL_ACTION]?.value ?? "");
+    if (parsed.error) {
+        await ack({ response_action: "errors", errors: { [PUZZLE_URL_BLOCK]: parsed.error } });
+        return;
+    }
+    await ack();
+
+    let responseUrl;
+    try {
+        responseUrl = new URL(JSON.parse(view.private_metadata).responseUrl);
+        if (responseUrl.protocol !== "https:") throw new Error("not https");
+    } catch {
+        console.error("New sheet form is missing a valid response_url");
+        return;
+    }
+    await createSheet({
+        userId: body.user.id,
+        sheetName: parsed.sheetName,
+        puzzleUrl: parsed.puzzleUrl,
+        respond: respondToUrl(responseUrl.href),
+    });
 });
 
 // OAuth2 callback: Google redirects the user's browser here with the one-time state created in
