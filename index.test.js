@@ -26,7 +26,7 @@ async function createFixture(t, { validBotToken = true, validAppToken = true, en
     const key = security.loadEncryptionKey(encodedKey);
     const state = {
         refreshError: undefined, files: [], created: 0, authOptions: undefined, credentials: undefined,
-        tokenRequest: undefined, tokens: undefined, listQuery: undefined, createdName: undefined, createError: undefined, listError: undefined, listGate: undefined, openedViews: [], sheetUpdates: [], sheetError: undefined,
+        tokenRequest: undefined, tokens: undefined, listQuery: undefined, createdName: undefined, createError: undefined, listError: undefined, listGate: undefined, openedViews: [], updatedViews: [], viewUpdateError: undefined, sheetUpdates: [], sheetError: undefined,
     };
     let app;
     let db;
@@ -80,6 +80,10 @@ async function createFixture(t, { validBotToken = true, validAppToken = true, en
                         if (String(url).endsWith("/views.open")) {
                             state.openedViews.push(Object.fromEntries(new URLSearchParams(options.body)));
                             return json({ ok: true });
+                        }
+                        if (String(url).endsWith("/views.update")) {
+                            state.updatedViews.push(Object.fromEntries(new URLSearchParams(options.body)));
+                            return json(state.viewUpdateError ? { ok: false, error: state.viewUpdateError } : { ok: true });
                         }
                         return respondFetch(url, options);
                     },
@@ -244,7 +248,7 @@ async function createFixture(t, { validBotToken = true, validAppToken = true, en
     };
     // Delivers a modal submission the way Slack does and resolves with the ack, which can carry
     // validation errors back to the open modal.
-    const submitModal = async ({ url, userId = "U_TEST", metadata = { responseUrl: "https://example.test/response" } } = {}) => {
+    const sendModalInteraction = async ({ url, userId = "U_TEST", metadata = { responseUrl: "https://example.test/response" }, type = "view_submission" } = {}) => {
         assert.ok(socket, "the app never connected to Slack");
         const envelopeId = crypto.randomUUID();
         const acked = new Promise((resolve, reject) => {
@@ -256,16 +260,21 @@ async function createFixture(t, { validBotToken = true, validAppToken = true, en
             type: "interactive",
             accepts_response_payload: true,
             payload: {
-                type: "view_submission", team: { id: "T_TEST" }, user: { id: userId, team_id: "T_TEST" },
+                type, team: { id: "T_TEST" }, user: { id: userId, team_id: "T_TEST" },
+                ...(type === "block_actions" ? { actions: [{
+                    type: "plain_text_input", block_id: "puzzle_url", action_id: "url", value: url,
+                }] } : {}),
                 api_app_id: "A_TEST", token: "unused", trigger_id: "trigger-test",
                 view: {
-                    id: "V_TEST", type: "modal", callback_id: "new_sheet_modal", private_metadata: JSON.stringify(metadata),
+                    id: "V_TEST", hash: "test-hash", type: "modal", callback_id: "new_sheet_modal", private_metadata: JSON.stringify(metadata),
                     state: { values: { puzzle_url: { url: { type: "plain_text_input", value: url } } } },
                 },
             },
         }));
         return acked;
     };
+    const submitModal = (options) => sendModalInteraction(options);
+    const changePuzzleUrl = (options) => sendModalInteraction({ ...options, type: "block_actions" });
     const waitForMessages = async (count) => {
         for (let attempt = 0; attempt < 100 && messages.length < count; attempt++) {
             await setTimeout(10);
@@ -281,7 +290,7 @@ async function createFixture(t, { validBotToken = true, validAppToken = true, en
     // The authorization link is the last token of the ephemeral message sent to the user.
     const authorizationState = (message) => new URL(message.text.match(/https:\/\/\S+$/)[0]).searchParams.get("state");
     return {
-        send, submitModal, messages, errors, warnings, logs, events, state, sql, waitForMessages, forwarded, context,
+        send, submitModal, changePuzzleUrl, messages, errors, warnings, logs, events, state, sql, waitForMessages, forwarded, context,
         key, storeToken, callback, authorizationState, baseUrl, slack,
         get tunnel() { return tunnel; },
         get connected() { return Boolean(socket); },
@@ -337,6 +346,7 @@ test("a command without a name opens a modal that carries the response URL", asy
     assert.equal(view.callback_id, "new_sheet_modal");
     assert.equal(view.blocks[0].block_id, "puzzle_url");
     assert.equal(JSON.parse(view.private_metadata).responseUrl, "https://example.test/response");
+    assert.match(view.blocks[1].text.text, /Enter a puzzle URL/);
     assert.equal(fixture.messages.length, 0);
 });
 
@@ -359,10 +369,47 @@ test("a puzzle URL after the command opens the modal prefilled instead of creati
     for (let attempt = 0; attempt < 100 && !fixture.state.openedViews.length; attempt++) await setTimeout(10);
     const view = JSON.parse(fixture.state.openedViews[0].view);
     assert.equal(view.blocks[0].element.initial_value, url);
+    assert.equal(view.blocks[1].text.text, "Sheet name\nlights_down_mode");
     assert.equal(JSON.parse(view.private_metadata).responseUrl, "https://example.test/response");
     await setTimeout(50);
     assert.equal(fixture.state.created, 0);
     assert.equal(fixture.messages.length, 0);
+});
+
+test("editing the puzzle URL updates the preview using the submission parser without creating a sheet", async (t) => {
+    const fixture = await createFixture(t);
+    for (const [url, expected] of [
+        ["https://example.com/puzzles/Some%20Puzzle/?a=1", "Some Puzzle"],
+        ["https://example.com/", "The URL has no puzzle name in its path."],
+        ["", "Enter a puzzle URL to preview the sheet name."],
+    ]) {
+        const count = fixture.state.updatedViews.length;
+        await fixture.changePuzzleUrl({ url });
+        for (let attempt = 0; attempt < 100 && fixture.state.updatedViews.length === count; attempt++) await setTimeout(10);
+        const update = fixture.state.updatedViews[count];
+        assert.equal(update.view_id, "V_TEST");
+        assert.equal(update.hash, "test-hash");
+        const view = JSON.parse(update.view);
+        assert.equal(view.blocks[1].text.text, `Sheet name\n${expected}`);
+        assert.equal(JSON.parse(view.private_metadata).responseUrl, "https://example.test/response");
+        assert.equal(view.blocks[0].block_id, "puzzle_url");
+        assert.equal(view.blocks[0].element.action_id, "url");
+        assert.equal(view.blocks[0].dispatch_action, true);
+    }
+    assert.equal(fixture.state.created, 0);
+    await fixture.storeToken("U_TEST", "test-refresh");
+    await fixture.submitModal({ url: "https://example.com/puzzles/Some%20Puzzle/?a=1" });
+    await fixture.waitForMessages(2);
+    assert.equal(fixture.state.createdName, "Some Puzzle");
+});
+
+test("a failed preview update is logged", async (t) => {
+    const fixture = await createFixture(t);
+    fixture.state.viewUpdateError = "hash_conflict";
+    await fixture.changePuzzleUrl({ url: "https://example.com/puzzle" });
+    for (let attempt = 0; attempt < 100 && !fixture.errors.length; attempt++) await setTimeout(10);
+    assert.match(fixture.errors.join("\n"), /Error updating the sheet name preview/);
+    assert.equal(fixture.state.created, 0);
 });
 
 test("invalid puzzle URLs are rejected in the modal without creating anything", async (t) => {

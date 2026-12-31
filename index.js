@@ -268,6 +268,38 @@ function validateSheetName(sheetName) {
     return null;
 }
 
+function newSheetModal(puzzleUrl, privateMetadata) {
+    const parsed = puzzleUrl.trim() ? parsePuzzleUrl(puzzleUrl) : null;
+    return {
+        type: "modal",
+        callback_id: NEW_SHEET_MODAL,
+        private_metadata: privateMetadata,
+        title: { type: "plain_text", text: "New puzzle sheet" },
+        submit: { type: "plain_text", text: "Create sheet" },
+        close: { type: "plain_text", text: "Cancel" },
+        blocks: [{
+            type: "input",
+            block_id: PUZZLE_URL_BLOCK,
+            dispatch_action: true,
+            label: { type: "plain_text", text: "Puzzle URL" },
+            element: {
+                type: "plain_text_input",
+                action_id: PUZZLE_URL_ACTION,
+                dispatch_action_config: { trigger_actions_on: ["on_character_entered"] },
+                placeholder: { type: "plain_text", text: "https://puzzles.mit.edu/2026/hunt/puzzles/lights_down_mode/" },
+                ...(puzzleUrl ? { initial_value: puzzleUrl } : {}),
+            },
+        }, {
+            type: "section",
+            text: {
+                type: "plain_text",
+                text: `Sheet name\n${parsed ? (parsed.error ?? parsed.sheetName) : "Enter a puzzle URL to preview the sheet name."}`,
+                emoji: false,
+            },
+        }],
+    };
+}
+
 // Modal submissions have no respond(), so replies go to the slash command's response_url, which
 // the modal carries in its private_metadata.
 function respondToUrl(responseUrl) {
@@ -403,28 +435,9 @@ app.command("/new-sheet", async ({ command, ack, respond, client }) => {
     const isPuzzleUrl = Boolean(linkText) && /^https?:\/\//i.test(linkText);
     if (!sheetName || isPuzzleUrl) {
         try {
-            const urlElement = {
-                type: "plain_text_input",
-                action_id: PUZZLE_URL_ACTION,
-                placeholder: { type: "plain_text", text: "https://puzzles.mit.edu/2026/hunt/puzzles/lights_down_mode/" },
-            };
-            if (isPuzzleUrl) urlElement.initial_value = linkText;
             await client.views.open({
                 trigger_id,
-                view: {
-                    type: "modal",
-                    callback_id: NEW_SHEET_MODAL,
-                    private_metadata: JSON.stringify({ responseUrl: response_url }),
-                    title: { type: "plain_text", text: "New puzzle sheet" },
-                    submit: { type: "plain_text", text: "Create sheet" },
-                    close: { type: "plain_text", text: "Cancel" },
-                    blocks: [{
-                        type: "input",
-                        block_id: PUZZLE_URL_BLOCK,
-                        label: { type: "plain_text", text: "Puzzle URL" },
-                        element: urlElement,
-                    }],
-                },
+                view: newSheetModal(isPuzzleUrl ? linkText : "", JSON.stringify({ responseUrl: response_url })),
             });
         } catch (err) {
             console.error("Error opening the new sheet form:", err.message);
@@ -441,6 +454,22 @@ app.command("/new-sheet", async ({ command, ack, respond, client }) => {
         return;
     }
     await createSheet({ userId: user_id, sheetName, respond });
+});
+
+app.action({ block_id: PUZZLE_URL_BLOCK, action_id: PUZZLE_URL_ACTION }, async ({ ack, body, client }) => {
+    await ack();
+    if (body.view?.callback_id !== NEW_SHEET_MODAL) return;
+    const view = body.view;
+    const puzzleUrl = view.state.values[PUZZLE_URL_BLOCK]?.[PUZZLE_URL_ACTION]?.value ?? "";
+    try {
+        await client.views.update({
+            view_id: view.id,
+            hash: view.hash,
+            view: newSheetModal(puzzleUrl, view.private_metadata),
+        });
+    } catch (err) {
+        console.error("Error updating the sheet name preview:", err.message);
+    }
 });
 
 app.view(NEW_SHEET_MODAL, async ({ ack, view, body }) => {
