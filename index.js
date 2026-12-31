@@ -384,8 +384,8 @@ async function createSheet({ userId, sheetName, puzzleUrl, respond }) {
     }
 }
 
-// Slash command handler: `/new-sheet` opens a modal for the puzzle URL, and `/new-sheet Name`
-// still creates a sheet with that exact name.
+// Slash command handler: `/new-sheet` opens a modal for the puzzle URL, `/new-sheet <url>` opens
+// it prefilled with that URL, and `/new-sheet Name` creates a sheet with that exact name.
 app.command("/new-sheet", async ({ command, ack, respond, client }) => {
     const { user_id, text, response_url, trigger_id } = command;
 
@@ -398,8 +398,17 @@ app.command("/new-sheet", async ({ command, ack, respond, client }) => {
     }
 
     const sheetName = text?.trim();
-    if (!sheetName) {
+    // Text that starts with http(s):// is a puzzle URL; Slack may wrap links as <url> or <url|label>.
+    const linkText = sheetName?.replace(/^<([^|>]+)(?:\|[^>]*)?>$/, "$1");
+    const isPuzzleUrl = Boolean(linkText) && /^https?:\/\//i.test(linkText);
+    if (!sheetName || isPuzzleUrl) {
         try {
+            const urlElement = {
+                type: "plain_text_input",
+                action_id: PUZZLE_URL_ACTION,
+                placeholder: { type: "plain_text", text: "https://puzzles.mit.edu/2026/hunt/puzzles/lights_down_mode/" },
+            };
+            if (isPuzzleUrl) urlElement.initial_value = linkText;
             await client.views.open({
                 trigger_id,
                 view: {
@@ -413,11 +422,7 @@ app.command("/new-sheet", async ({ command, ack, respond, client }) => {
                         type: "input",
                         block_id: PUZZLE_URL_BLOCK,
                         label: { type: "plain_text", text: "Puzzle URL" },
-                        element: {
-                            type: "plain_text_input",
-                            action_id: PUZZLE_URL_ACTION,
-                            placeholder: { type: "plain_text", text: "https://puzzles.mit.edu/2026/hunt/puzzles/lights_down_mode/" },
-                        },
+                        element: urlElement,
                     }],
                 },
             });

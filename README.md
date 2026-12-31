@@ -2,8 +2,10 @@
 
 Create a Google Sheet in a configured Drive folder. Run `/new-sheet` to open a form,
 paste a puzzle URL such as `https://puzzles.mit.edu/2026/hunt/puzzles/lights_down_mode/`,
-and the sheet is named after the last path segment (`lights_down_mode`). `/new-sheet Sheet Name`
-still creates a sheet with exactly that name.
+and the sheet is named after the last path segment (`lights_down_mode`). Passing the URL, as in
+`/new-sheet https://puzzles.mit.edu/2026/hunt/puzzles/lights_down_mode/`, opens the form prefilled so you
+can create the sheet or cancel.
+`/new-sheet Sheet Name` still creates a sheet with exactly that name.
 The app receives Slack commands over Socket Mode, an outbound WebSocket connection
 that it opens to Slack, so Slack never needs to reach it over HTTP. Bolt for JavaScript
 handles the connection, command acknowledgements, and replies. Google authorization is

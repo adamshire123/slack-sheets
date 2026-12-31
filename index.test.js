@@ -351,6 +351,20 @@ test("submitting a puzzle URL creates a sheet named after the last path segment"
     assert.equal(fixture.state.sheetUpdates.length, 0);
 });
 
+test("a puzzle URL after the command opens the modal prefilled instead of creating a sheet", async (t) => {
+    const fixture = await createFixture(t);
+    await fixture.storeToken("U_TEST", "test-refresh");
+    const url = "https://puzzles.mit.edu/2026/hunt/puzzles/lights_down_mode/";
+    await fixture.send({ text: `<${url}|label>` });
+    for (let attempt = 0; attempt < 100 && !fixture.state.openedViews.length; attempt++) await setTimeout(10);
+    const view = JSON.parse(fixture.state.openedViews[0].view);
+    assert.equal(view.blocks[0].element.initial_value, url);
+    assert.equal(JSON.parse(view.private_metadata).responseUrl, "https://example.test/response");
+    await setTimeout(50);
+    assert.equal(fixture.state.created, 0);
+    assert.equal(fixture.messages.length, 0);
+});
+
 test("invalid puzzle URLs are rejected in the modal without creating anything", async (t) => {
     const fixture = await createFixture(t);
     await fixture.storeToken("U_TEST", "test-refresh");
